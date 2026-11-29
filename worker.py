@@ -244,6 +244,12 @@ def run_job(store, row, engine):
                     'size_bytes': artifact.stat().st_size,
                 })
             store.validation.record_job_result(row['id'], token, status, manifest_artifacts)
+            try:
+                store.publish_continuation(root, row['id'])
+            except (OSError, sqlite3.Error) as exc:
+                # O coordenador reconcilia jobs marcados com auto_continue; a execução
+                # não deve virar falha nem derrubar o worker por indisponibilidade da outbox.
+                print(f"Continuação de {row['id']} será reconciliada: {exc}", flush=True)
         if not accepted and destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
 
