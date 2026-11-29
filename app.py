@@ -14,7 +14,7 @@ import requests
 import streamlit as st
 import streamlit.components.v1 as components
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict
-from agente import _clean_option, build_agent, complete_pending_calls
+from agente import _clean_option, build_agent, complete_pending_calls, current_job_notice
 from ingestao import build_ingestion
 from jobs import JobStore, TERMINAL, data_dir
 from security import SecurityStore, assess_file, format_alerts, safe_to_display
@@ -22,6 +22,7 @@ from storage import (artifacts, create_session, safe_name, save_messages,
                      decision_log, question_cycles, record_decision,
                      save_session_settings, session_meta, session_settings,
                      rename_session)
+from token_meter import TokenMeter
 
 st.set_page_config(page_title='Qwen · Homelab', page_icon='🧪', layout='wide')
 BASE = data_dir()
@@ -221,6 +222,9 @@ def task_panel(root_path: str):
     """Renderiza o estado da fila e os controles das tarefas da conversa ativa."""
     active_root = Path(root_path)
     queue = JobStore(active_root.parent)
+    # Fecha a janela entre o commit terminal/validação e a publicação da outbox.
+    # É idempotente e permite que o coordenador retome sem qualquer ação humana.
+    queue.reconcile_continuations()
     st.subheader('Execuções Python')
     st.caption(queue.worker_status())
     st.caption('2 CPUs · 2 GiB RAM · sem rede · 256 MiB de trabalho temporário · uma tarefa por vez')
@@ -277,12 +281,23 @@ def task_panel(root_path: str):
                 if st.button('Cancelar tarefa', key='cancel_' + job['job_id']):
                     queue.cancel(active_root, job['job_id'])
                     st.rerun()
-            elif st.button('Analisar resultado', key='analyze_' + job['job_id']):
-                st.session_state.pending_prompt = (
-                    f"Consulte get_job_status para a tarefa {job['job_id']}. "
-                    'Analise os logs e os artefatos. Explique o resultado ou a causa do erro. '
-                    'Não enfileire nova execução sem eu pedir.')
-                st.rerun()
+            else:
+                continuation = queue.continuation_for_job(active_root, job['job_id'])
+                if continuation and continuation['status'] in ('pending', 'running'):
+                    st.info('A análise será retomada automaticamente pelo coordenador.')
+                elif continuation and continuation['status'] == 'completed':
+                    st.success('Análise automática concluída.')
+                    history = active_root / 'conversation.json'
+                    if history.exists() and str(active_root) == st.session_state.root:
+                        persisted = messages_from_dict(json.loads(history.read_text(encoding='utf-8')))
+                        if len(persisted) > len(st.session_state.messages):
+                            st.session_state.messages = persisted
+                            st.rerun(scope='app')
+                else:
+                    if continuation and continuation['error']:
+                        st.error('A análise automática falhou: ' + continuation['error'])
+                    elif continuation is None:
+                        st.info('Resultado concluído; aguardando a publicação automática para análise.')
 
 
 def system_temperature():
@@ -422,8 +437,31 @@ with monitor_tab:
     st.subheader('Recursos do servidor')
     st.caption('Estado do modelo e métricas do host atualizados automaticamente a cada 2 segundos.')
     system_monitor(base_url.strip(), model.strip())
+    st.subheader('Token Meter global')
+    global_usage = TokenMeter(BASE).summary()
+    global_cols = st.columns(4)
+    global_cols[0].metric('Tokens de entrada', global_usage['input_tokens'] if global_usage['input_tokens'] is not None else '—')
+    global_cols[1].metric('Tokens de saída', global_usage['output_tokens'] if global_usage['output_tokens'] is not None else '—')
+    global_cols[2].metric('Total conhecido', global_usage['known_total_tokens'] if global_usage['known_total_tokens'] is not None else '—')
+    global_cols[3].metric('Chamadas físicas', global_usage['calls'])
+    st.caption(f"Chamadas sem contagem fornecida pelo modelo: {global_usage['unknown_calls']}")
+    global_models = TokenMeter(BASE).by_model()
+    if global_models:
+        st.dataframe(global_models, hide_index=True, use_container_width=True)
 
 with chat_tab:
+    usage = TokenMeter(BASE).summary(session_id=root.name)
+    with st.expander('🧮 Uso de tokens nesta conversa', expanded=False):
+        token_cols = st.columns(4)
+        token_cols[0].metric('Entrada', usage['input_tokens'] if usage['input_tokens'] is not None else '—')
+        token_cols[1].metric('Saída', usage['output_tokens'] if usage['output_tokens'] is not None else '—')
+        token_cols[2].metric('Total conhecido', usage['known_total_tokens'] if usage['known_total_tokens'] is not None else '—')
+        token_cols[3].metric('Chamadas', usage['calls'])
+        st.caption(f"Cache de entrada: {usage['cached_input_tokens'] if usage['cached_input_tokens'] is not None else '—'} · "
+                   f"Chamadas sem contagem: {usage['unknown_calls']}")
+        models = TokenMeter(BASE).by_model(session_id=root.name)
+        if models:
+            st.dataframe(models, hide_index=True, use_container_width=True)
     st.caption('Exemplo: “Crie um script Python, salve em work/exemplo.py e execute.”')
     for message in st.session_state.messages:
         if isinstance(message, HumanMessage):
@@ -432,7 +470,7 @@ with chat_tab:
         elif isinstance(message, AIMessage):
             if message.content:
                 with st.chat_message('assistant'):
-                    st.markdown(message.content)
+                    st.markdown(current_job_notice(message.content, root))
             for call in message.tool_calls:
                 with st.expander('🔧 ' + call['name']):
                     st.json(call['args'])

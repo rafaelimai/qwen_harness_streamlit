@@ -16,9 +16,11 @@ from storage import (artifacts, create_session, decision_log, record_decision,
                      question_cache, question_cycles, rename_session, session_meta,
                      save_session_settings, session_settings, write_text_file)
 from jobs import JobStore
-from agente import _plain_options, _plain_question, build_agent, make_tools
+from agente import (_plain_options, _plain_question, build_agent, current_job_notice,
+                    make_tools, repeated_tool_call)
 from worker import extract_outputs, run_job, recover, DockerEngine
 from security import SecurityStore, assess_content, assess_python, decision_for
+from coordinator import process_continuation
 
 
 def setup_job(tmp_path, key='request-1', timeout=10):
@@ -28,6 +30,37 @@ def setup_job(tmp_path, key='request-1', timeout=10):
     store = JobStore(tmp_path)
     job = store.enqueue(root, 'work/test.py', [], timeout, key)
     return root, store, job
+
+
+def test_persisted_job_notice_reflects_current_status(tmp_path):
+    """Evita que o chat continue exibindo queued depois de a tarefa terminar."""
+    root, store, job = setup_job(tmp_path)
+    notice = (f"Tarefa `{job['job_id']}` registrada com status **queued**. "
+              'Acompanhe na aba **Tarefas**. Quando terminar, clique em **Analisar resultado**.')
+    assert 'em andamento' in current_job_notice(notice, root)
+    claimed = store.claim()
+    store.update_attempt(job['job_id'], claimed['active_token'], status='failed',
+                         finished_at='2026-11-28T13:48:28+00:00', error='empty file')
+    refreshed = current_job_notice(notice, root)
+    assert 'status **failed**' in refreshed
+    assert 'empty file' in refreshed
+    assert current_job_notice('Mensagem normal.', root) == 'Mensagem normal.'
+
+
+def test_repeated_tool_call_detects_only_consecutive_identical_calls():
+    messages = []
+    for index in range(3):
+        call_id = f'call-{index}'
+        messages.extend([
+            AIMessage(content='', tool_calls=[{
+                'id': call_id, 'name': 'list_files', 'args': {}, 'type': 'tool_call'}]),
+            ToolMessage(content='{"files": []}', name='list_files', tool_call_id=call_id),
+        ])
+    assert repeated_tool_call(messages) == 'list_files'
+    messages[-2] = AIMessage(content='', tool_calls=[{
+        'id': 'call-2', 'name': 'read_file', 'args': {'path': 'work/a.py'},
+        'type': 'tool_call'}])
+    assert repeated_tool_call(messages) is None
 
 
 def test_write_code_extension_and_overwrite(tmp_path):
@@ -116,6 +149,98 @@ def test_queue_snapshot_idempotence_and_session_ownership(tmp_path):
     assert store.cancel(root, job['job_id'])['status'] == 'cancelled'
     assert store.claim() is None
     assert JobStore(tmp_path).get(root, job['job_id'])['status'] == 'cancelled'
+
+
+def test_terminal_result_publishes_one_fenced_continuation(tmp_path):
+    """Deduplica a retomada e impede que uma tentativa antiga confirme seu resultado."""
+    root, store, job = setup_job(tmp_path)
+    claimed = store.claim()
+    assert store.update_attempt(job['job_id'], claimed['active_token'], status='succeeded',
+                                finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                                artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed['active_token'], 'succeeded', [])
+    first = store.publish_continuation(root, job['job_id'])
+    second = store.publish_continuation(root, job['job_id'])
+    assert first['id'] == second['id']
+    request = store.claim_continuation()
+    assert request['job_id'] == job['job_id']
+    assert store.claim_continuation() is None
+    assert not store.finish_continuation(request['id'], 'token-obsoleto')
+    assert store.finish_continuation(request['id'], request['active_token'])
+    assert store.continuation_for_job(root, job['job_id'])['status'] == 'completed'
+
+
+def test_reconciler_restores_missing_continuation_for_new_jobs(tmp_path):
+    root, store, job = setup_job(tmp_path)
+    claimed = store.claim()
+    store.update_attempt(job['job_id'], claimed['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed['active_token'], 'succeeded', [])
+    assert store.continuation_for_job(root, job['job_id']) is None
+    assert store.reconcile_continuations() == 1
+    assert store.continuation_for_job(root, job['job_id'])['status'] == 'pending'
+
+
+def test_legacy_continuation_schema_is_preserved_and_migrated(tmp_path):
+    """O banco experimental antigo não pode derrubar a interface atual."""
+    import sqlite3
+    path = tmp_path / 'jobs.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.executescript('''
+            CREATE TABLE continuation_requests (
+              continuation_id TEXT PRIMARY KEY,
+              session_id TEXT NOT NULL,
+              job_id TEXT NOT NULL,
+              state TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            INSERT INTO continuation_requests VALUES
+              ('legacy-1','session-a','job-old','COMPLETED','2026-11-27T00:00:00+00:00');
+        ''')
+    store = JobStore(tmp_path)
+    with store.db() as db:
+        current = {row['name'] for row in db.execute(
+            'PRAGMA table_info(continuation_requests)')}
+        legacy = db.execute(
+            'SELECT continuation_id,state FROM continuation_requests_legacy_v1').fetchone()
+    assert {'id', 'status', 'active_token', 'lease_expires_at'} <= current
+    assert tuple(legacy) == ('legacy-1', 'COMPLETED')
+
+
+def test_ui_has_no_manual_result_analysis_fallback():
+    """Resultados terminados seguem somente pela outbox/coordenador."""
+    source = (Path(__file__).parent / 'app.py').read_text(encoding='utf-8')
+    assert "st.button('Analisar resultado'" not in source
+    assert 'queue.reconcile_continuations()' in source
+
+
+def test_coordinator_resumes_with_structural_event_not_human_message(tmp_path):
+    """A retomada preserva a autoria humana e persiste a resposta automática."""
+    from storage import save_messages
+    root, store, job = setup_job(tmp_path)
+    save_messages(root, [HumanMessage(content='Execute e analise')])
+    claimed = store.claim()
+    store.update_attempt(job['job_id'], claimed['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed['active_token'], 'succeeded', [])
+    request = store.publish_continuation(root, job['job_id'])
+    observed = {}
+
+    class FakeGraph:
+        def stream(self, state, **kwargs):
+            observed['messages'] = list(state['messages'])
+            yield {'model': {'messages': [AIMessage(content='Resultado analisado.')]}}
+
+    def graph_factory(*args):
+        return FakeGraph()
+
+    process_continuation(store, request, graph_factory)
+    history = json.loads((root / 'conversation.json').read_text(encoding='utf-8'))
+    assert [message['type'] for message in history] == ['human', 'system', 'ai']
+    assert 'JOB_RESULT_AVAILABLE' in observed['messages'][-1].content
+    assert history[-1]['data']['content'] == 'Resultado analisado.'
 
 
 def test_snapshot_links_and_limits(tmp_path, monkeypatch):

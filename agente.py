@@ -17,6 +17,7 @@ from ingestao import build_ingestion
 from jobs import JobStore
 from security import (RISK_ORDER, SecurityStore, assess_content, assess_file, assess_python,
                       decision_for, format_alerts, merge_semantic_review, safe_to_display)
+from token_meter import TokenMeter, TokenMeterCallback
 
 SYSTEM = '''Você é um assistente de pesquisa e programação no homelab. Responda em português.
 Você converte documentos, consulta arquivos, grava texto/código e enfileira Python.
@@ -53,6 +54,29 @@ curta as duas escolhas conflitantes e pergunte qual deve prevalecer. Só prossig
 Ao iniciar uma sequência de consultas, declare em ask_user o cycle_goal e uma lista objetiva de
 definition_of_done. Faça uma pergunta por turno. Enquanto algum critério estiver pendente, continue
 o ciclo; quando todos estiverem atendidos, deixe de perguntar e retome a execução automaticamente.'''
+
+JOB_NOTICE_RE = re.compile(r'^Tarefa `(job_[0-9a-f]+)` registrada com status \*\*[^*]+\*\*\.')
+
+
+def current_job_notice(content: str, root: Path) -> str:
+    """Atualiza avisos de enqueue persistidos sem reescrever o histórico da conversa."""
+    match = JOB_NOTICE_RE.match(content)
+    if not match:
+        return content
+    try:
+        job = JobStore(root.parent).get(root, match.group(1))
+    except (OSError, ValueError):
+        return content
+    status = job['status']
+    if status in ('queued', 'starting', 'running'):
+        return (f"Tarefa `{job['job_id']}` em andamento, com status **{status}**. "
+                'Acompanhe os detalhes na aba **Tarefas**.')
+    if status == 'succeeded':
+        return (f"Tarefa `{job['job_id']}` concluída com sucesso. "
+                'A análise do resultado será retomada automaticamente.')
+    detail = f" Motivo: `{job['error']}`." if job.get('error') else ''
+    return (f"Tarefa `{job['job_id']}` terminou com status **{status}**.{detail} "
+            'A análise da falha será retomada automaticamente.')
 
 
 def _plain_question(text) -> str | None:
@@ -174,6 +198,25 @@ Retorne somente JSON com: aligned_with_user_goal (boolean), risk
             return value
     except Exception:
         pass
+    return None
+
+
+def repeated_tool_call(messages, limit: int = 3) -> str | None:
+    """Detecta um ciclo de chamadas consecutivas idênticas da mesma ferramenta."""
+    signatures = []
+    index = len(messages) - 1
+    while index >= 1 and isinstance(messages[index], ToolMessage):
+        tool_message = messages[index]
+        ai_message = messages[index - 1]
+        calls = getattr(ai_message, 'tool_calls', [])
+        call = next((item for item in calls if item['id'] == tool_message.tool_call_id), None)
+        if call is None:
+            break
+        signatures.append((call['name'], json.dumps(call.get('args', {}), sort_keys=True,
+                                                     ensure_ascii=False, default=str)))
+        index -= 2
+    if len(signatures) >= limit and len(set(signatures[:limit])) == 1:
+        return signatures[0][0]
     return None
 
 
@@ -397,9 +440,12 @@ def make_tools(root: Path, reviewer=None, runtime_context: dict | None = None):
 def build_agent(root: Path, base_url: str, model: str, temperature: float, max_tokens: int):
     """Monta e compila o grafo do agente para uma conversa e um modelo local."""
     runtime_context = {}
+    usage_callback = TokenMeterCallback(TokenMeter(root.parent), session_id=root.name,
+                                        model_id=model)
     raw_llm = ChatOpenAI(base_url=base_url, api_key='local', model=model,
                          temperature=temperature, max_tokens=max_tokens,
-                         timeout=1800, max_retries=0)
+                         timeout=1800, max_retries=0, callbacks=[usage_callback],
+                         stream_usage=True)
     tools = make_tools(root, reviewer=raw_llm, runtime_context=runtime_context)
     llm = raw_llm.bind_tools(tools)
 
@@ -495,7 +541,17 @@ def build_agent(root: Path, base_url: str, model: str, temperature: float, max_t
             if (result.get('awaiting_user') or result.get('awaiting_approval')
                     or result.get('security_denied') or result.get('job_id')):
                 return 'handoff'
+        if repeated_tool_call(state['messages']):
+            return 'loop_stop'
         return 'model'
+
+    def loop_stop(state):
+        """Encerra um ciclo improdutivo do modelo antes do limite global do grafo."""
+        tool_name = repeated_tool_call(state['messages']) or 'desconhecida'
+        return {'messages': [AIMessage(content=(
+            f'Interrompi um ciclo: o modelo repetiu a ferramenta `{tool_name}` sem avançar. '
+            'Tente reformular o pedido ou iniciar um novo turno; os resultados já obtidos '
+            'continuam preservados.'))]}
 
     def handoff(state):
         """Transforma uma pausa ou tarefa enfileirada em uma mensagem ao usuário."""
@@ -520,17 +576,20 @@ def build_agent(root: Path, base_url: str, model: str, temperature: float, max_t
             text = result['question']
         else:
             text = (f"Tarefa `{result['job_id']}` registrada com status **{result['status']}**. "
-                    'Acompanhe na aba **Tarefas**. Quando terminar, clique em **Analisar resultado**.')
+                    'Acompanhe os detalhes na aba **Tarefas**.')
         return {'messages': [AIMessage(content=text)]}
 
     graph = StateGraph(MessagesState)
     graph.add_node('model', call_model)
     graph.add_node('tools', ToolNode(tools, handle_tool_errors=lambda e: f'Falha na ferramenta: {e}'))
     graph.add_node('handoff', handoff)
+    graph.add_node('loop_stop', loop_stop)
     graph.add_edge(START, 'model')
     graph.add_conditional_edges('model', tools_condition)
-    graph.add_conditional_edges('tools', route_after_tools, {'model':'model','handoff':'handoff'})
+    graph.add_conditional_edges('tools', route_after_tools,
+                                {'model':'model','handoff':'handoff','loop_stop':'loop_stop'})
     graph.add_edge('handoff', END)
+    graph.add_edge('loop_stop', END)
     return graph.compile()
 
 

@@ -103,17 +103,51 @@ class JobStore:
                   exit_code INTEGER, error TEXT, artifacts TEXT NOT NULL DEFAULT '[]',
                   active_token TEXT, lease_expires_at TEXT,
                   attempt_number INTEGER NOT NULL DEFAULT 0,
+                  auto_continue INTEGER NOT NULL DEFAULT 0,
                   UNIQUE(session_id, request_key)
                 );
                 CREATE TABLE IF NOT EXISTS worker_state (
                   id INTEGER PRIMARY KEY CHECK(id=1), heartbeat TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS continuation_requests (
+                  id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE,
+                  session_id TEXT NOT NULL, result_version_id TEXT,
+                  status TEXT NOT NULL, created_at TEXT NOT NULL,
+                  claimed_at TEXT, finished_at TEXT, active_token TEXT,
+                  lease_expires_at TEXT, error TEXT,
+                  FOREIGN KEY(job_id) REFERENCES jobs(id)
+                );
             ''')
+            continuation_columns = {
+                row['name'] for row in db.execute('PRAGMA table_info(continuation_requests)')
+            }
+            if continuation_columns and 'id' not in continuation_columns:
+                # Uma versão experimental anterior usava a mesma tabela com outro
+                # contrato (continuation_id/state/source_turn_id). Preserve-a para
+                # auditoria e crie a outbox atual sem reinterpretar estados antigos.
+                legacy_name = 'continuation_requests_legacy_v1'
+                legacy_exists = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (legacy_name,)).fetchone()
+                if legacy_exists:
+                    raise RuntimeError('Migração ambígua da tabela de continuações.')
+                db.execute(f'ALTER TABLE continuation_requests RENAME TO {legacy_name}')
+                db.executescript('''
+                    CREATE TABLE continuation_requests (
+                      id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE,
+                      session_id TEXT NOT NULL, result_version_id TEXT,
+                      status TEXT NOT NULL, created_at TEXT NOT NULL,
+                      claimed_at TEXT, finished_at TEXT, active_token TEXT,
+                      lease_expires_at TEXT, error TEXT,
+                      FOREIGN KEY(job_id) REFERENCES jobs(id)
+                    );
+                ''')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
             migrations = {
                 'active_token': 'ALTER TABLE jobs ADD COLUMN active_token TEXT',
                 'lease_expires_at': 'ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT',
                 'attempt_number': 'ALTER TABLE jobs ADD COLUMN attempt_number INTEGER NOT NULL DEFAULT 0',
+                'auto_continue': 'ALTER TABLE jobs ADD COLUMN auto_continue INTEGER NOT NULL DEFAULT 0',
             }
             for column, statement in migrations.items():
                 if column not in columns:
@@ -187,8 +221,8 @@ class JobStore:
                         raise ValueError('O snapshot diverge do script aprovado; execução cancelada.')
                 (directory / 'logs').mkdir()
                 db.execute('''INSERT INTO jobs
-                    (id,session_id,request_key,payload,snapshot_sha256,status,created_at)
-                    VALUES (?,?,?,?,?,'queued',?)''',
+                    (id,session_id,request_key,payload,snapshot_sha256,status,created_at,auto_continue)
+                    VALUES (?,?,?,?,?,'queued',?,1)''',
                     (job_id, session_id, request_key, payload, digest, now()))
             except BaseException:
                 shutil.rmtree(directory, ignore_errors=True)
@@ -316,6 +350,83 @@ class JobStore:
         """Retorna tentativas em andamento; a retomada depende do vencimento do lease."""
         with self.db() as db:
             return [dict(r) for r in db.execute("SELECT * FROM jobs WHERE status IN ('starting','running')")]
+
+    def publish_continuation(self, root: Path, job_id: str):
+        """Publica uma continuação terminal uma única vez, depois da validação."""
+        job = self.get(root, job_id)
+        if job['status'] not in TERMINAL:
+            raise ValueError('A tarefa ainda não terminou.')
+        result_version = (job.get('validation') or {}).get('result_version_id')
+        if not result_version:
+            raise ValueError('O resultado ainda não foi publicado para validação.')
+        continuation_id = 'continuation_' + sha256(
+            f'{job_id}\0{result_version}'.encode()).hexdigest()[:24]
+        with self.db() as db:
+            db.execute('''INSERT OR IGNORE INTO continuation_requests
+                (id,job_id,session_id,result_version_id,status,created_at)
+                VALUES (?,?,?,?,\'pending\',?)''',
+                (continuation_id, job_id, root.name, result_version, now()))
+            row = db.execute('SELECT * FROM continuation_requests WHERE job_id=?',
+                             (job_id,)).fetchone()
+        return dict(row)
+
+    def claim_continuation(self, at=None, lease_seconds: int = 1800):
+        """Reserva uma continuação pendente ou abandonada com fencing por tentativa."""
+        current = instant(at)
+        current_text = current.isoformat()
+        expires = (current + timedelta(seconds=lease_seconds)).isoformat()
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('''SELECT * FROM continuation_requests
+                WHERE status='pending' OR
+                  (status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
+                ORDER BY created_at LIMIT 1''', (current_text,)).fetchone()
+            if not row:
+                return None
+            token = uuid4().hex
+            changed = db.execute('''UPDATE continuation_requests SET status='running',
+                claimed_at=?, active_token=?, lease_expires_at=?, error=NULL
+                WHERE id=? AND (status='pending' OR
+                  (status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?))''',
+                (current_text, token, expires, row['id'], current_text))
+            if changed.rowcount != 1:
+                return None
+            return dict(db.execute('SELECT * FROM continuation_requests WHERE id=?',
+                                   (row['id'],)).fetchone())
+
+    def finish_continuation(self, continuation_id: str, token: str, *, error: str | None = None):
+        """Confirma a continuação somente se a tentativa ainda detiver o fencing token."""
+        status = 'failed' if error else 'completed'
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status=?, finished_at=?,
+                error=?, lease_expires_at=NULL WHERE id=? AND active_token=? AND status='running' ''',
+                (status, now(), error, continuation_id, token))
+        return changed.rowcount == 1
+
+    def continuation_for_job(self, root: Path, job_id: str):
+        """Consulta a continuação de uma tarefa pertencente à conversa."""
+        session_id = self.session(root)
+        with self.db() as db:
+            row = db.execute('''SELECT * FROM continuation_requests
+                WHERE job_id=? AND session_id=?''', (job_id, session_id)).fetchone()
+        return dict(row) if row else None
+
+    def reconcile_continuations(self):
+        """Republica continuações novas perdidas entre validação e outbox."""
+        with self.db() as db:
+            rows = db.execute('''SELECT j.id,j.session_id FROM jobs j
+                LEFT JOIN continuation_requests c ON c.job_id=j.id
+                WHERE j.auto_continue=1 AND j.status IN
+                  ('succeeded','failed','cancelled','timed_out','interrupted')
+                  AND c.id IS NULL ORDER BY j.finished_at LIMIT 100''').fetchall()
+        published = 0
+        for row in rows:
+            try:
+                self.publish_continuation(self.base / row['session_id'], row['id'])
+                published += 1
+            except ValueError:
+                pass  # A validação ainda não publicou sua versão de resultado.
+        return published
 
     def decide_validation(self, root: Path, job_id: str, criterion_id: str,
                           action: str, actor_id: str = 'local-user'):
