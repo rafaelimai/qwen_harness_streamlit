@@ -71,12 +71,21 @@ def current_job_notice(content: str, root: Path) -> str:
     if status in ('queued', 'starting', 'running'):
         return (f"Tarefa `{job['job_id']}` em andamento, com status **{status}**. "
                 'Acompanhe os detalhes na aba **Tarefas**.')
+    continuation = JobStore(root.parent).continuation_for_job(root, job['job_id'])
+    continuation_status = continuation and continuation['status']
+    analysis = {
+        'pending': 'Aguardando análise automática pelo Qwen.',
+        'running': 'O Qwen está analisando o resultado agora.',
+        'completed': 'A análise automática foi concluída.',
+        'failed': 'A análise automática falhou.',
+        'paused': 'A análise automática está pausada.',
+        'dismissed': 'A análise automática foi dispensada.',
+    }.get(continuation_status, 'Aguardando publicação para análise automática.')
     if status == 'succeeded':
-        return (f"Tarefa `{job['job_id']}` concluída com sucesso. "
-                'A análise do resultado será retomada automaticamente.')
+        return f"Tarefa `{job['job_id']}` concluída com sucesso. {analysis}"
     detail = f" Motivo: `{job['error']}`." if job.get('error') else ''
     return (f"Tarefa `{job['job_id']}` terminou com status **{status}**.{detail} "
-            'A análise da falha será retomada automaticamente.')
+            + analysis)
 
 
 def _plain_question(text) -> str | None:

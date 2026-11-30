@@ -245,3 +245,5 @@ def test_active_turn_projection_orders_running_before_pending(tmp_path):
         (claimed['turn_id'], 'running'), (second['turn_id'], 'pending')
     ]
     assert first['turn_id'] == claimed['turn_id']
+    assert [turn['turn_id'] for turn in store.running_turns()] == [claimed['turn_id']]
+    assert store.running_turns(at='2999-01-01T00:00:00+00:00') == []

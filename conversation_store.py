@@ -624,6 +624,15 @@ class ConversationStore:
                          priority,created_at,turn_id''', (session_id,)).fetchall()
         return [self._decode(row) for row in rows]
 
+    def running_turns(self, *, at=None) -> list[dict]:
+        """Lista atividades globais cujo lease ainda indica execução saudável."""
+        timestamp = _now(at).isoformat()
+        with self.db() as db:
+            rows = db.execute('''SELECT * FROM turns WHERE status='running'
+                AND lease_expires_at IS NOT NULL AND lease_expires_at>?
+                ORDER BY claimed_at,turn_id''', (timestamp,)).fetchall()
+        return [self._decode(row) for row in rows]
+
     def events(self, session_id: str) -> list[dict]:
         """Retorna o log de auditoria na ordem autoritativa do fluxo."""
         with self.db() as db:

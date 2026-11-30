@@ -48,6 +48,14 @@ def test_persisted_job_notice_reflects_current_status(tmp_path):
     refreshed = current_job_notice(notice, root)
     assert 'status **failed**' in refreshed
     assert 'empty file' in refreshed
+    assert 'Aguardando publicação' in refreshed
+    store.validation.record_job_result(job['job_id'], claimed['active_token'], 'failed', [])
+    store.publish_continuation(root, job['job_id'])
+    assert 'Aguardando análise automática' in current_job_notice(notice, root)
+    request = store.claim_continuation()
+    assert 'analisando o resultado agora' in current_job_notice(notice, root)
+    store.finish_continuation(request['id'], request['active_token'])
+    assert 'análise automática foi concluída' in current_job_notice(notice, root)
     assert current_job_notice('Mensagem normal.', root) == 'Mensagem normal.'
 
 

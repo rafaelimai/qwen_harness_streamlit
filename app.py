@@ -128,6 +128,29 @@ conversation_db = ensure_runtime_conversation(root, saved_llm['model'])
 st.session_state.messages = load_messages(conversation_db, root.name)
 store = JobStore(BASE)
 
+
+@st.fragment(run_every='2s')
+def global_qwen_activity(base_path: str, current_session_id: str):
+    """Mostra inferências de qualquer conversa, independentemente da aba aberta."""
+    base = Path(base_path)
+    running = ConversationStore(base).running_turns()
+    if not running:
+        return
+    with st.container(border=True):
+        st.markdown('**Qwen em atividade**')
+        for turn in running:
+            snapshot = turn.get('config_snapshot') or {}
+            job_id = snapshot.get('job_id')
+            session_root = base / turn['session_id']
+            title = (session_meta(session_root).get('title', turn['session_id'])
+                     if session_root.exists() else turn['session_id'])
+            location = 'esta conversa' if turn['session_id'] == current_session_id else title
+            if turn.get('turn_kind') == 'job_result':
+                detail = f'Analisando resultado de `{job_id or "job desconhecido"}` · {location}'
+            else:
+                detail = f'Respondendo a uma mensagem · {location}'
+            st.caption(detail)
+
 with st.sidebar:
     st.title('🧪 Qwen · Homelab')
     if st.button('Nova conversa', use_container_width=True):
@@ -195,6 +218,7 @@ with st.sidebar:
 
 st.title(meta['title'] if meta['title'] != 'Nova conversa' else 'Seu laboratório, em conversa')
 st.caption('Qwen local • ferramentas LangGraph • execução Python em tarefas isoladas')
+global_qwen_activity(str(BASE), root.name)
 monitor_tab, chat_tab, docs_tab, jobs_tab, files_tab = st.tabs(
     ['📊 Sistema', '💬 Conversa', '📄 Documentos', '⚙️ Tarefas', '📦 Arquivos'])
 
@@ -498,7 +522,22 @@ def conversation_sync(root_path: str):
         st.info(label)
     if len(active_turns) > 1:
         st.caption(f'{len(active_turns) - 1} turno(s) adicional(is) na fila desta conversa.')
-    if messages_to_dict(persisted) != messages_to_dict(st.session_state.messages):
+    # Avisos de job são projeções: seu texto muda quando o banco muda, mesmo
+    # sem uma nova mensagem no histórico. Force o rerun ao detectar essa transição.
+    notice_projection = tuple(
+        current_job_notice(message.content, active_root)
+        for message in persisted
+        if isinstance(message, AIMessage) and isinstance(message.content, str)
+        and message.content.startswith('Tarefa `job_')
+    )
+    projection_key = 'job_notice_projection_' + active_root.name
+    previous_projection = st.session_state.get(projection_key)
+    st.session_state[projection_key] = notice_projection
+    messages_changed = messages_to_dict(persisted) != messages_to_dict(
+        st.session_state.messages)
+    projection_changed = (previous_projection is not None
+                          and previous_projection != notice_projection)
+    if messages_changed or projection_changed:
         st.session_state.messages = persisted
         st.rerun(scope='app')
 
