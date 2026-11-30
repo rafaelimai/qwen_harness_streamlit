@@ -256,7 +256,12 @@ def make_tools(root: Path, reviewer=None, runtime_context: dict | None = None):
 
     def assess_input(text: str, source: str, can_authorize: bool = False) -> dict:
         assessment = assess_content(text, source, can_authorize)
-        review = _semantic_content_review(reviewer, text=text, source=source, assessment=assessment)
+        # Não ocupe o modelo para "revisar" uma saída inexistente. Isso era
+        # particularmente nocivo no get_job_status: um job sem stdout/stderr
+        # iniciava outra inferência antes de a ferramenta conseguir responder.
+        review = (_semantic_content_review(reviewer, text=text, source=source,
+                                           assessment=assessment)
+                  if text and text.strip() else None)
         assessment['semantic_review'] = review
         if review and review['risk'] in ('moderate', 'high', 'critical'):
             if RISK_ORDER[review['risk']] > RISK_ORDER[assessment['risk']]:

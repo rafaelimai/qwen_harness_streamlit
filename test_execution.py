@@ -170,6 +170,53 @@ def test_terminal_result_publishes_one_fenced_continuation(tmp_path):
     assert store.continuation_for_job(root, job['job_id'])['status'] == 'completed'
 
 
+def test_failed_continuation_retries_with_limit_and_manual_recovery(tmp_path):
+    root, store, job = setup_job(tmp_path)
+    claimed_job = store.claim()
+    store.update_attempt(job['job_id'], claimed_job['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed_job['active_token'],
+                                       'succeeded', [])
+    store.publish_continuation(root, job['job_id'])
+
+    base = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)
+    for attempt in range(1, 4):
+        claimed_at = base + timedelta(seconds=attempt * 20)
+        request = store.claim_continuation(at=claimed_at)
+        assert request['attempt_number'] == attempt
+        assert store.finish_continuation(
+            request['id'], request['active_token'], error='modelo indisponível',
+            at=claimed_at + timedelta(seconds=1))
+    failed = store.continuation_for_job(root, job['job_id'])
+    assert failed['status'] == 'failed'
+    assert failed['attempt_number'] == 3
+    assert failed['next_attempt_at'] is None
+    assert store.claim_continuation(at='2026-11-28T16:00:00+00:00') is None
+
+    assert store.retry_continuation(root, job['job_id'])
+    assert store.claim_continuation(at='2026-11-28T16:00:01+00:00')['attempt_number'] == 1
+
+
+def test_failed_continuation_can_be_dismissed(tmp_path):
+    root, store, job = setup_job(tmp_path)
+    claimed_job = store.claim()
+    store.update_attempt(job['job_id'], claimed_job['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed_job['active_token'],
+                                       'succeeded', [])
+    request = store.publish_continuation(root, job['job_id'])
+    request = store.claim_continuation(at='2026-11-28T15:00:00+00:00')
+    store.finish_continuation(request['id'], request['active_token'], error='erro')
+    # Dispensa é oferecida ao esgotar tentativas; force o estado equivalente.
+    with store.db() as db:
+        db.execute('UPDATE continuation_requests SET attempt_number=3,next_attempt_at=NULL WHERE id=?',
+                   (request['id'],))
+    assert store.dismiss_continuation(root, job['job_id'])
+    assert store.continuation_for_job(root, job['job_id'])['status'] == 'dismissed'
+
+
 def test_reconciler_restores_missing_continuation_for_new_jobs(tmp_path):
     root, store, job = setup_job(tmp_path)
     claimed = store.claim()
@@ -213,6 +260,21 @@ def test_ui_has_no_manual_result_analysis_fallback():
     source = (Path(__file__).parent / 'app.py').read_text(encoding='utf-8')
     assert "st.button('Analisar resultado'" not in source
     assert 'queue.reconcile_continuations()' in source
+
+
+def test_empty_job_logs_do_not_trigger_semantic_llm_review(tmp_path):
+    """get_job_status vazio deve responder sem abrir outra inferência."""
+    root, store, job = setup_job(tmp_path)
+
+    class Reviewer:
+        def invoke(self, messages):
+            raise AssertionError('revisor não deveria ser chamado para logs vazios')
+
+    status_tool = {tool.name: tool for tool in make_tools(root, reviewer=Reviewer())}[
+        'get_job_status']
+    result = status_tool.invoke({'job_id': job['job_id']})
+    assert result['job_id'] == job['job_id']
+    assert result['security']['semantic_review'] is None
 
 
 def test_coordinator_resumes_with_structural_event_not_human_message(tmp_path):
@@ -471,6 +533,13 @@ def test_tar_rejects_escape_and_links(tmp_path, name, kind):
     stream.seek(0)
     with pytest.raises(ValueError):
         extract_outputs(stream, tmp_path / 'out')
+
+
+def test_empty_output_archive_means_no_artifacts(tmp_path):
+    """Programa sem arquivos em outputs ainda pode concluir com sucesso."""
+    destination = tmp_path / 'collected'
+    assert extract_outputs(io.BytesIO(b''), destination) == []
+    assert destination.is_dir()
 
 
 def test_docker_flags(tmp_path):

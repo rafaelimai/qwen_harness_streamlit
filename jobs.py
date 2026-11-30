@@ -19,6 +19,7 @@ MAX_SNAPSHOT_FILES = 2000
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_OUTPUT_FILES = 1000
 LEASE_GRACE_SECONDS = 60
+MAX_CONTINUATION_ATTEMPTS = 3
 
 
 def data_dir():
@@ -115,6 +116,8 @@ class JobStore:
                   status TEXT NOT NULL, created_at TEXT NOT NULL,
                   claimed_at TEXT, finished_at TEXT, active_token TEXT,
                   lease_expires_at TEXT, error TEXT,
+                  attempt_number INTEGER NOT NULL DEFAULT 0,
+                  next_attempt_at TEXT, dismissed_at TEXT,
                   FOREIGN KEY(job_id) REFERENCES jobs(id)
                 );
             ''')
@@ -139,9 +142,23 @@ class JobStore:
                       status TEXT NOT NULL, created_at TEXT NOT NULL,
                       claimed_at TEXT, finished_at TEXT, active_token TEXT,
                       lease_expires_at TEXT, error TEXT,
+                      attempt_number INTEGER NOT NULL DEFAULT 0,
+                      next_attempt_at TEXT, dismissed_at TEXT,
                       FOREIGN KEY(job_id) REFERENCES jobs(id)
                     );
                 ''')
+            continuation_columns = {
+                row['name'] for row in db.execute('PRAGMA table_info(continuation_requests)')
+            }
+            continuation_migrations = {
+                'attempt_number': ('ALTER TABLE continuation_requests ADD COLUMN '
+                                   'attempt_number INTEGER NOT NULL DEFAULT 0'),
+                'next_attempt_at': 'ALTER TABLE continuation_requests ADD COLUMN next_attempt_at TEXT',
+                'dismissed_at': 'ALTER TABLE continuation_requests ADD COLUMN dismissed_at TEXT',
+            }
+            for column, statement in continuation_migrations.items():
+                if column not in continuation_columns:
+                    db.execute(statement)
             columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
             migrations = {
                 'active_token': 'ALTER TABLE jobs ADD COLUMN active_token TEXT',
@@ -378,29 +395,71 @@ class JobStore:
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT * FROM continuation_requests
-                WHERE status='pending' OR
+                WHERE (status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR
+                  (status='failed' AND attempt_number<? AND next_attempt_at IS NOT NULL
+                    AND next_attempt_at<=?) OR
                   (status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
-                ORDER BY created_at LIMIT 1''', (current_text,)).fetchone()
+                ORDER BY created_at LIMIT 1''',
+                (current_text, MAX_CONTINUATION_ATTEMPTS, current_text, current_text)).fetchone()
             if not row:
                 return None
             token = uuid4().hex
             changed = db.execute('''UPDATE continuation_requests SET status='running',
-                claimed_at=?, active_token=?, lease_expires_at=?, error=NULL
-                WHERE id=? AND (status='pending' OR
+                claimed_at=?, active_token=?, lease_expires_at=?, error=NULL,
+                next_attempt_at=NULL,attempt_number=attempt_number+1
+                WHERE id=? AND ((status='pending' AND
+                  (next_attempt_at IS NULL OR next_attempt_at<=?)) OR
+                  (status='failed' AND attempt_number<? AND next_attempt_at IS NOT NULL
+                    AND next_attempt_at<=?) OR
                   (status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?))''',
-                (current_text, token, expires, row['id'], current_text))
+                (current_text, token, expires, row['id'], current_text,
+                 MAX_CONTINUATION_ATTEMPTS, current_text, current_text))
             if changed.rowcount != 1:
                 return None
             return dict(db.execute('SELECT * FROM continuation_requests WHERE id=?',
                                    (row['id'],)).fetchone())
 
-    def finish_continuation(self, continuation_id: str, token: str, *, error: str | None = None):
+    def finish_continuation(self, continuation_id: str, token: str, *, error: str | None = None,
+                            at=None):
         """Confirma a continuação somente se a tentativa ainda detiver o fencing token."""
-        status = 'failed' if error else 'completed'
+        current = instant(at)
         with self.db() as db:
+            row = db.execute('''SELECT attempt_number FROM continuation_requests
+                WHERE id=? AND active_token=? AND status='running' ''',
+                (continuation_id, token)).fetchone()
+            if row is None:
+                return False
+            status = 'failed' if error else 'completed'
+            next_attempt = None
+            if error and row['attempt_number'] < MAX_CONTINUATION_ATTEMPTS:
+                delay_seconds = 5 * (2 ** max(row['attempt_number'] - 1, 0))
+                next_attempt = (current + timedelta(seconds=delay_seconds)).isoformat()
             changed = db.execute('''UPDATE continuation_requests SET status=?, finished_at=?,
-                error=?, lease_expires_at=NULL WHERE id=? AND active_token=? AND status='running' ''',
-                (status, now(), error, continuation_id, token))
+                error=?, lease_expires_at=NULL,next_attempt_at=?
+                WHERE id=? AND active_token=? AND status='running' ''',
+                (status, current.isoformat(), error, next_attempt, continuation_id, token))
+        return changed.rowcount == 1
+
+    def retry_continuation(self, root: Path, job_id: str):
+        """Reabre manualmente uma análise esgotada, preservando seu histórico."""
+        session_id = self.session(root)
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status='pending',
+                attempt_number=0,next_attempt_at=NULL,error=NULL,dismissed_at=NULL,
+                finished_at=NULL,active_token=NULL,lease_expires_at=NULL
+                WHERE job_id=? AND session_id=? AND status='failed' ''',
+                (job_id, session_id))
+        return changed.rowcount == 1
+
+    def dismiss_continuation(self, root: Path, job_id: str):
+        """Registra que o usuário dispensou a análise automática esgotada."""
+        session_id = self.session(root)
+        timestamp = now()
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status='dismissed',
+                dismissed_at=?,next_attempt_at=NULL,lease_expires_at=NULL
+                WHERE job_id=? AND session_id=? AND status='failed' ''',
+                (timestamp, job_id, session_id))
         return changed.rowcount == 1
 
     def continuation_for_job(self, root: Path, job_id: str):

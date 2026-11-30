@@ -293,9 +293,26 @@ def task_panel(root_path: str):
                         if len(persisted) > len(st.session_state.messages):
                             st.session_state.messages = persisted
                             st.rerun(scope='app')
+                elif continuation and continuation['status'] == 'dismissed':
+                    st.info('Análise automática dispensada pelo usuário.')
                 else:
                     if continuation and continuation['error']:
-                        st.error('A análise automática falhou: ' + continuation['error'])
+                        attempts = continuation.get('attempt_number', 0)
+                        retry_at = continuation.get('next_attempt_at')
+                        st.error(f'A análise automática falhou na tentativa {attempts}: ' +
+                                 continuation['error'])
+                        if retry_at:
+                            st.caption('Nova tentativa automática agendada para ' + retry_at)
+                        else:
+                            retry_col, dismiss_col = st.columns(2)
+                            if retry_col.button('Tentar análise novamente',
+                                                key='retry_analysis_' + job['job_id']):
+                                queue.retry_continuation(active_root, job['job_id'])
+                                st.rerun()
+                            if dismiss_col.button('Dispensar análise',
+                                                  key='dismiss_analysis_' + job['job_id']):
+                                queue.dismiss_continuation(active_root, job['job_id'])
+                                st.rerun()
                     elif continuation is None:
                         st.info('Resultado concluído; aguardando a publicação automática para análise.')
 
