@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -16,11 +17,14 @@ from storage import (artifacts, create_session, decision_log, record_decision,
                      question_cache, question_cycles, rename_session, session_meta,
                      save_session_settings, session_settings, write_text_file)
 from jobs import JobStore
+from conversation_store import ConversationStore
+from conversation_runtime import ensure_runtime_conversation, submit_human_message
 from agente import (_plain_options, _plain_question, build_agent, current_job_notice,
                     make_tools, repeated_tool_call)
 from worker import extract_outputs, run_job, recover, DockerEngine
 from security import SecurityStore, assess_content, assess_python, decision_for
-from coordinator import process_continuation
+from coordinator import (NonRetryableTurnError, process_continuation,
+                         process_next_user_turn, process_turn)
 
 
 def setup_job(tmp_path, key='request-1', timeout=10):
@@ -44,6 +48,14 @@ def test_persisted_job_notice_reflects_current_status(tmp_path):
     refreshed = current_job_notice(notice, root)
     assert 'status **failed**' in refreshed
     assert 'empty file' in refreshed
+    assert 'Aguardando publicação' in refreshed
+    store.validation.record_job_result(job['job_id'], claimed['active_token'], 'failed', [])
+    store.publish_continuation(root, job['job_id'])
+    assert 'Aguardando análise automática' in current_job_notice(notice, root)
+    request = store.claim_continuation()
+    assert 'analisando o resultado agora' in current_job_notice(notice, root)
+    store.finish_continuation(request['id'], request['active_token'])
+    assert 'análise automática foi concluída' in current_job_notice(notice, root)
     assert current_job_notice('Mensagem normal.', root) == 'Mensagem normal.'
 
 
@@ -170,6 +182,53 @@ def test_terminal_result_publishes_one_fenced_continuation(tmp_path):
     assert store.continuation_for_job(root, job['job_id'])['status'] == 'completed'
 
 
+def test_failed_continuation_retries_with_limit_and_manual_recovery(tmp_path):
+    root, store, job = setup_job(tmp_path)
+    claimed_job = store.claim()
+    store.update_attempt(job['job_id'], claimed_job['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed_job['active_token'],
+                                       'succeeded', [])
+    store.publish_continuation(root, job['job_id'])
+
+    base = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)
+    for attempt in range(1, 4):
+        claimed_at = base + timedelta(seconds=attempt * 20)
+        request = store.claim_continuation(at=claimed_at)
+        assert request['attempt_number'] == attempt
+        assert store.finish_continuation(
+            request['id'], request['active_token'], error='modelo indisponível',
+            at=claimed_at + timedelta(seconds=1))
+    failed = store.continuation_for_job(root, job['job_id'])
+    assert failed['status'] == 'failed'
+    assert failed['attempt_number'] == 3
+    assert failed['next_attempt_at'] is None
+    assert store.claim_continuation(at='2026-11-28T16:00:00+00:00') is None
+
+    assert store.retry_continuation(root, job['job_id'])
+    assert store.claim_continuation(at='2026-11-28T16:00:01+00:00')['attempt_number'] == 1
+
+
+def test_failed_continuation_can_be_dismissed(tmp_path):
+    root, store, job = setup_job(tmp_path)
+    claimed_job = store.claim()
+    store.update_attempt(job['job_id'], claimed_job['active_token'], status='succeeded',
+                         finished_at='2026-11-28T15:00:00+00:00', exit_code=0,
+                         artifacts='[]')
+    store.validation.record_job_result(job['job_id'], claimed_job['active_token'],
+                                       'succeeded', [])
+    request = store.publish_continuation(root, job['job_id'])
+    request = store.claim_continuation(at='2026-11-28T15:00:00+00:00')
+    store.finish_continuation(request['id'], request['active_token'], error='erro')
+    # Dispensa é oferecida ao esgotar tentativas; force o estado equivalente.
+    with store.db() as db:
+        db.execute('UPDATE continuation_requests SET attempt_number=3,next_attempt_at=NULL WHERE id=?',
+                   (request['id'],))
+    assert store.dismiss_continuation(root, job['job_id'])
+    assert store.continuation_for_job(root, job['job_id'])['status'] == 'dismissed'
+
+
 def test_reconciler_restores_missing_continuation_for_new_jobs(tmp_path):
     root, store, job = setup_job(tmp_path)
     claimed = store.claim()
@@ -196,7 +255,7 @@ def test_legacy_continuation_schema_is_preserved_and_migrated(tmp_path):
               created_at TEXT NOT NULL
             );
             INSERT INTO continuation_requests VALUES
-              ('legacy-1','session-a','job-old','COMPLETED','2026-11-27T00:00:00+00:00');
+              ('legacy-1','session-a','job-old','RESUME_PENDING','2026-11-27T00:00:00+00:00');
         ''')
     store = JobStore(tmp_path)
     with store.db() as db:
@@ -205,7 +264,10 @@ def test_legacy_continuation_schema_is_preserved_and_migrated(tmp_path):
         legacy = db.execute(
             'SELECT continuation_id,state FROM continuation_requests_legacy_v1').fetchone()
     assert {'id', 'status', 'active_token', 'lease_expires_at'} <= current
-    assert tuple(legacy) == ('legacy-1', 'COMPLETED')
+    assert tuple(legacy) == ('legacy-1', 'RESUME_PENDING')
+    dispositions = store.legacy_continuation_dispositions()
+    assert [(item['legacy_continuation_id'], item['job_id'], item['disposition'])
+            for item in dispositions] == [('legacy-1', 'job-old', 'dismissed')]
 
 
 def test_ui_has_no_manual_result_analysis_fallback():
@@ -213,6 +275,21 @@ def test_ui_has_no_manual_result_analysis_fallback():
     source = (Path(__file__).parent / 'app.py').read_text(encoding='utf-8')
     assert "st.button('Analisar resultado'" not in source
     assert 'queue.reconcile_continuations()' in source
+
+
+def test_empty_job_logs_do_not_trigger_semantic_llm_review(tmp_path):
+    """get_job_status vazio deve responder sem abrir outra inferência."""
+    root, store, job = setup_job(tmp_path)
+
+    class Reviewer:
+        def invoke(self, messages):
+            raise AssertionError('revisor não deveria ser chamado para logs vazios')
+
+    status_tool = {tool.name: tool for tool in make_tools(root, reviewer=Reviewer())}[
+        'get_job_status']
+    result = status_tool.invoke({'job_id': job['job_id']})
+    assert result['job_id'] == job['job_id']
+    assert result['security']['semantic_review'] is None
 
 
 def test_coordinator_resumes_with_structural_event_not_human_message(tmp_path):
@@ -233,14 +310,64 @@ def test_coordinator_resumes_with_structural_event_not_human_message(tmp_path):
             observed['messages'] = list(state['messages'])
             yield {'model': {'messages': [AIMessage(content='Resultado analisado.')]}}
 
-    def graph_factory(*args):
+    def graph_factory(*args, **kwargs):
         return FakeGraph()
 
     process_continuation(store, request, graph_factory)
     history = json.loads((root / 'conversation.json').read_text(encoding='utf-8'))
-    assert [message['type'] for message in history] == ['human', 'system', 'ai']
+    assert [message['type'] for message in history] == ['human']  # legado somente leitura
+    authoritative = ConversationStore(tmp_path).messages(root.name)
+    assert [message['payload']['type'] for message in authoritative] == [
+        'human', 'system', 'ai'
+    ]
     assert 'JOB_RESULT_AVAILABLE' in observed['messages'][-1].content
-    assert history[-1]['data']['content'] == 'Resultado analisado.'
+    assert authoritative[-1]['payload']['data']['content'] == 'Resultado analisado.'
+
+
+def test_turn_renews_lease_and_commits_only_after_generation(tmp_path):
+    root = create_session(tmp_path)
+    conversations = ensure_runtime_conversation(root, 'qwen')
+    submit_human_message(conversations, root.name, HumanMessage(content='Olá'),
+                         config_snapshot={'model_id': 'qwen'})
+    turn = conversations.claim_turn(lease_seconds=1)
+
+    class SlowGraph:
+        def stream(self, state, **kwargs):
+            time.sleep(0.04)
+            yield {'model': {'messages': [AIMessage(content='Concluído')]}}
+
+    with patch.object(conversations, 'renew_turn', wraps=conversations.renew_turn) as renew:
+        process_turn(conversations, root, turn,
+                     graph_factory=lambda *args, **kwargs: SlowGraph(), renew_interval=0.01)
+    assert renew.call_count >= 1
+    assert [item['payload']['data']['content'] for item in conversations.messages(root.name)] == [
+        'Olá', 'Concluído'
+    ]
+
+
+def test_unsafe_tool_effect_disables_automatic_turn_retry(tmp_path):
+    root = create_session(tmp_path)
+    conversations = ensure_runtime_conversation(root, 'qwen')
+    submit_human_message(conversations, root.name, HumanMessage(content='Grave'),
+                         config_snapshot={'model_id': 'qwen'})
+    turn = conversations.claim_turn()
+
+    class FailingGraph:
+        def stream(self, state, **kwargs):
+            yield {'model': {'messages': [AIMessage(content='', tool_calls=[{
+                'id': 'write-1', 'name': 'write_file', 'args': {'path': 'work/a.txt'},
+                'type': 'tool_call'}])]}}
+            yield {'tools': {'messages': [ToolMessage(
+                content='gravado', tool_call_id='write-1', name='write_file')]}}
+            raise RuntimeError('conexão perdida')
+
+    with pytest.raises(NonRetryableTurnError, match='write_file'):
+        process_turn(conversations, root, turn,
+                     graph_factory=lambda *args, **kwargs: FailingGraph())
+    # Nenhuma mensagem candidata fica visível sem commit cercado.
+    assert [item['payload']['data']['content'] for item in conversations.messages(root.name)] == [
+        'Grave'
+    ]
 
 
 def test_snapshot_links_and_limits(tmp_path, monkeypatch):
@@ -471,6 +598,13 @@ def test_tar_rejects_escape_and_links(tmp_path, name, kind):
     stream.seek(0)
     with pytest.raises(ValueError):
         extract_outputs(stream, tmp_path / 'out')
+
+
+def test_empty_output_archive_means_no_artifacts(tmp_path):
+    """Programa sem arquivos em outputs ainda pode concluir com sucesso."""
+    destination = tmp_path / 'collected'
+    assert extract_outputs(io.BytesIO(b''), destination) == []
+    assert destination.is_dir()
 
 
 def test_docker_flags(tmp_path):
@@ -785,11 +919,15 @@ def test_ui_question_options_resume_next_turn(tmp_path, monkeypatch):
     with patch('agente.ChatOpenAI', FakeModel):
         app = AppTest.from_file(str(Path(__file__).parent / 'app.py')).run(timeout=30)
         app.chat_input[0].set_value('Preciso de um arquivo').run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert not app.exception
         assert sum('Qual formato deseja?' in m.value for m in app.markdown) == 1
         assert not any(m.value == 'Sua resposta' for m in app.markdown)
         next(r for r in app.radio if r.label == 'Escolha uma alternativa').set_value('CSV').run(timeout=30)
         next(b for b in app.button if b.label == 'Enviar resposta').click().run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert not app.exception
         assert any('Formato escolhido: CSV.' in m.value for m in app.markdown)
 
@@ -817,11 +955,15 @@ def test_ui_question_other_opens_text_and_resumes(tmp_path, monkeypatch):
     with patch('agente.ChatOpenAI', FakeModel):
         app = AppTest.from_file(str(Path(__file__).parent / 'app.py')).run(timeout=30)
         app.chat_input[0].set_value('Preciso de outro formato').run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert not any(t.label == 'Digite sua resposta' for t in app.text_input)
         next(r for r in app.radio if r.label == 'Escolha uma alternativa').set_value('Outros').run(timeout=30)
         custom = next(t for t in app.text_input if t.label == 'Digite sua resposta')
         custom.set_value('Parquet').run(timeout=30)
         next(b for b in app.button if b.label == 'Enviar resposta').click().run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert not app.exception
         assert any('Formato personalizado: Parquet.' in m.value for m in app.markdown)
 
@@ -851,11 +993,17 @@ def test_ui_question_answer_continues_with_next_question(tmp_path, monkeypatch):
     with patch('agente.ChatOpenAI', FakeModel):
         app = AppTest.from_file(str(Path(__file__).parent / 'app.py')).run(timeout=30)
         app.chat_input[0].set_value('Configure a exportação').run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         next(r for r in app.radio if r.label == 'Escolha uma alternativa').set_value('CSV').run(timeout=30)
         next(b for b in app.button if b.label == 'Enviar resposta').click().run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert any('Deseja cabeçalho?' in m.value for m in app.markdown)
         next(r for r in app.radio if r.label == 'Escolha uma alternativa').set_value('Sim').run(timeout=30)
         next(b for b in app.button if b.label == 'Enviar resposta').click().run(timeout=30)
+        process_next_user_turn(JobStore(tmp_path))
+        app.run(timeout=30)
         assert not app.exception
         assert any('Configuração concluída e fluxo retomado.' in m.value for m in app.markdown)
         # A interface mostra respostas curtas, sem expor a instrução interna de continuação.

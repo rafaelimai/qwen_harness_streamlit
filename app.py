@@ -5,6 +5,7 @@ import mimetypes
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -13,12 +14,15 @@ import psutil
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict
-from agente import _clean_option, build_agent, complete_pending_calls, current_job_notice
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_to_dict
+from agente import _clean_option, current_job_notice
+from conversation_runtime import (ensure_runtime_conversation, load_messages,
+                                  submit_human_message)
+from conversation_store import ConversationStore
 from ingestao import build_ingestion
 from jobs import JobStore, TERMINAL, data_dir
 from security import SecurityStore, assess_file, format_alerts, safe_to_display
-from storage import (artifacts, create_session, safe_name, save_messages,
+from storage import (artifacts, create_session, safe_name,
                      decision_log, question_cycles, record_decision,
                      save_session_settings, session_meta, session_settings,
                      rename_session)
@@ -121,7 +125,54 @@ llm_defaults = {
     'temperature': 0.2,
 }
 saved_llm = session_settings(root, llm_defaults)
+conversation_db = ensure_runtime_conversation(root, saved_llm['model'])
+st.session_state.messages = load_messages(conversation_db, root.name)
 store = JobStore(BASE)
+
+
+def duration_text(seconds: float) -> str:
+    """Formata uma duração sem esconder horas nem segundos."""
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f'{hours}h {minutes:02d}min {seconds:02d}s'
+    if minutes:
+        return f'{minutes}min {seconds:02d}s'
+    return f'{seconds}s'
+
+
+def elapsed_text(started_at: str | None) -> str:
+    """Formata tempo decorrido a partir de instante UTC persistido."""
+    if not started_at:
+        return 'tempo desconhecido'
+    started = datetime.fromisoformat(started_at)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return duration_text((datetime.now(timezone.utc) - started).total_seconds())
+
+
+@st.fragment(run_every='2s')
+def global_qwen_activity(base_path: str, current_session_id: str):
+    """Mostra inferências de qualquer conversa, independentemente da aba aberta."""
+    base = Path(base_path)
+    running = ConversationStore(base).running_turns()
+    if not running:
+        return
+    with st.container(border=True):
+        st.markdown('**Qwen em atividade**')
+        for turn in running:
+            snapshot = turn.get('config_snapshot') or {}
+            job_id = snapshot.get('job_id')
+            session_root = base / turn['session_id']
+            title = (session_meta(session_root).get('title', turn['session_id'])
+                     if session_root.exists() else turn['session_id'])
+            location = 'esta conversa' if turn['session_id'] == current_session_id else title
+            if turn.get('turn_kind') == 'job_result':
+                detail = f'Analisando resultado de `{job_id or "job desconhecido"}` · {location}'
+            else:
+                detail = f'Respondendo a uma mensagem · {location}'
+            st.caption(detail + ' · decorrido ' + elapsed_text(turn.get('claimed_at')))
 
 with st.sidebar:
     st.title('🧪 Qwen · Homelab')
@@ -145,12 +196,9 @@ with st.sidebar:
                             index=next((i for i,p in enumerate(sessions) if p == root), 0))
     if st.button('Abrir conversa'):
         chosen = BASE / selected
-        history = chosen / 'conversation.json'
         try:
-            messages = messages_from_dict(json.loads(history.read_text(encoding='utf-8'))) if history.exists() else []
-            messages.extend(complete_pending_calls(messages))
             st.session_state.root = str(chosen)
-            st.session_state.messages = messages
+            st.session_state.messages = []
             st.session_state.pop('pending_prompt', None)
             st.rerun()
         except (ValueError, OSError) as exc:
@@ -173,10 +221,13 @@ with st.sidebar:
                                      key='max_tokens_' + root.name)
         temperature = st.slider('Temperatura', 0.0, 1.0, float(saved_llm['temperature']), 0.1,
                                 key='temperature_' + root.name)
-        save_session_settings(root, {
+        saved_now = save_session_settings(root, {
             'base_url': base_url.strip(), 'model': model.strip(),
             'max_tokens': int(max_tokens), 'temperature': float(temperature),
         })
+        conversation = conversation_db.ensure_conversation(root.name, saved_now['model'])
+        if conversation['selected_model_id'] != saved_now['model']:
+            conversation_db.select_model(root.name, saved_now['model'], conversation['revision'])
         st.caption('Estes parâmetros são salvos automaticamente nesta conversa.')
         if st.button('Testar conexão'):
             try:
@@ -190,6 +241,7 @@ with st.sidebar:
 
 st.title(meta['title'] if meta['title'] != 'Nova conversa' else 'Seu laboratório, em conversa')
 st.caption('Qwen local • ferramentas LangGraph • execução Python em tarefas isoladas')
+global_qwen_activity(str(BASE), root.name)
 monitor_tab, chat_tab, docs_tab, jobs_tab, files_tab = st.tabs(
     ['📊 Sistema', '💬 Conversa', '📄 Documentos', '⚙️ Tarefas', '📦 Arquivos'])
 
@@ -285,17 +337,59 @@ def task_panel(root_path: str):
                 continuation = queue.continuation_for_job(active_root, job['job_id'])
                 if continuation and continuation['status'] in ('pending', 'running'):
                     st.info('A análise será retomada automaticamente pelo coordenador.')
+                    pause_col, dismiss_col = st.columns(2)
+                    if pause_col.button('Pausar análise',
+                                        key='pause_analysis_' + job['job_id']):
+                        queue.control_continuation(active_root, job['job_id'], 'pause')
+                        ConversationStore(active_root.parent).control_job_result(
+                            active_root.name, job['job_id'], 'pause')
+                        st.rerun()
+                    if dismiss_col.button('Dispensar análise',
+                                          key='dismiss_active_analysis_' + job['job_id']):
+                        queue.control_continuation(active_root, job['job_id'], 'dismiss')
+                        ConversationStore(active_root.parent).control_job_result(
+                            active_root.name, job['job_id'], 'dismiss')
+                        st.rerun()
                 elif continuation and continuation['status'] == 'completed':
                     st.success('Análise automática concluída.')
-                    history = active_root / 'conversation.json'
-                    if history.exists() and str(active_root) == st.session_state.root:
-                        persisted = messages_from_dict(json.loads(history.read_text(encoding='utf-8')))
+                    if str(active_root) == st.session_state.root:
+                        persisted = load_messages(
+                            ensure_runtime_conversation(active_root, session_settings(
+                                active_root, llm_defaults)['model']), active_root.name)
                         if len(persisted) > len(st.session_state.messages):
                             st.session_state.messages = persisted
                             st.rerun(scope='app')
+                elif continuation and continuation['status'] == 'dismissed':
+                    st.info('Análise automática dispensada pelo usuário.')
+                elif continuation and continuation['status'] == 'paused':
+                    st.warning('Análise automática pausada pelo usuário.')
+                    resume_col, dismiss_col = st.columns(2)
+                    if resume_col.button('Retomar análise',
+                                         key='resume_analysis_' + job['job_id']):
+                        queue.resume_continuation(active_root, job['job_id'])
+                        st.rerun()
+                    if dismiss_col.button('Dispensar análise',
+                                          key='dismiss_paused_analysis_' + job['job_id']):
+                        queue.control_continuation(active_root, job['job_id'], 'dismiss')
+                        st.rerun()
                 else:
                     if continuation and continuation['error']:
-                        st.error('A análise automática falhou: ' + continuation['error'])
+                        attempts = continuation.get('attempt_number', 0)
+                        retry_at = continuation.get('next_attempt_at')
+                        st.error(f'A análise automática falhou na tentativa {attempts}: ' +
+                                 continuation['error'])
+                        if retry_at:
+                            st.caption('Nova tentativa automática agendada para ' + retry_at)
+                        else:
+                            retry_col, dismiss_col = st.columns(2)
+                            if retry_col.button('Tentar análise novamente',
+                                                key='retry_analysis_' + job['job_id']):
+                                queue.retry_continuation(active_root, job['job_id'])
+                                st.rerun()
+                            if dismiss_col.button('Dispensar análise',
+                                                  key='dismiss_analysis_' + job['job_id']):
+                                queue.dismiss_continuation(active_root, job['job_id'])
+                                st.rerun()
                     elif continuation is None:
                         st.info('Resultado concluído; aguardando a publicação automática para análise.')
 
@@ -430,6 +524,49 @@ def system_monitor(base_url: str, model: str):
         load_col.metric('Load average', 'Indisponível')
 
 
+@st.fragment(run_every='2s')
+def conversation_sync(root_path: str):
+    """Atualiza a projeção do chat sem executar o agente no navegador."""
+    active_root = Path(root_path)
+    settings = session_settings(active_root, llm_defaults)
+    database = ensure_runtime_conversation(active_root, settings['model'])
+    persisted = load_messages(database, active_root.name)
+    active_turns = database.active_turns(active_root.name)
+    running = next((turn for turn in active_turns if turn['status'] == 'running'), None)
+    if running:
+        label = ('Analisando resultado da execução…'
+                 if running.get('turn_kind') == 'job_result' else 'Consultando Qwen…')
+        with st.status(label, expanded=False):
+            st.caption(
+                f"Turno {running['turn_id'][-8:]} · tentativa {running['attempt_number']} "
+                f"· decorrido {elapsed_text(running.get('claimed_at'))}")
+    elif active_turns:
+        first = active_turns[0]
+        label = ('Resultado aguardando o Qwen…'
+                 if first.get('turn_kind') == 'job_result' else 'Aguardando o Qwen…')
+        st.info(label + ' Tempo em fila: ' + elapsed_text(first.get('created_at')) + '.')
+    if len(active_turns) > 1:
+        st.caption(f'{len(active_turns) - 1} turno(s) adicional(is) na fila desta conversa.')
+    # Avisos de job são projeções: seu texto muda quando o banco muda, mesmo
+    # sem uma nova mensagem no histórico. Force o rerun ao detectar essa transição.
+    notice_projection = tuple(
+        current_job_notice(message.content, active_root)
+        for message in persisted
+        if isinstance(message, AIMessage) and isinstance(message.content, str)
+        and message.content.startswith('Tarefa `job_')
+    )
+    projection_key = 'job_notice_projection_' + active_root.name
+    previous_projection = st.session_state.get(projection_key)
+    st.session_state[projection_key] = notice_projection
+    messages_changed = messages_to_dict(persisted) != messages_to_dict(
+        st.session_state.messages)
+    projection_changed = (previous_projection is not None
+                          and previous_projection != notice_projection)
+    if messages_changed or projection_changed:
+        st.session_state.messages = persisted
+        st.rerun(scope='app')
+
+
 with jobs_tab:
     task_panel(str(root))
 
@@ -448,8 +585,19 @@ with monitor_tab:
     global_models = TokenMeter(BASE).by_model()
     if global_models:
         st.dataframe(global_models, hide_index=True, use_container_width=True)
+    legacy_dispositions = store.legacy_continuation_dispositions()
+    if legacy_dispositions:
+        with st.expander(
+                f'Continuações legadas dispensadas ({len(legacy_dispositions)})'):
+            st.caption('Registros preservados para auditoria; eles não serão executados.')
+            st.dataframe([
+                {'job_id': item['job_id'], 'estado legado': item['legacy_state'],
+                 'decisão': item['disposition'], 'registrado em': item['recorded_at']}
+                for item in legacy_dispositions
+            ], hide_index=True, use_container_width=True)
 
 with chat_tab:
+    conversation_sync(str(root))
     usage = TokenMeter(BASE).summary(session_id=root.name)
     with st.expander('🧮 Uso de tokens nesta conversa', expanded=False):
         token_cols = st.columns(4)
@@ -459,6 +607,11 @@ with chat_tab:
         token_cols[3].metric('Chamadas', usage['calls'])
         st.caption(f"Cache de entrada: {usage['cached_input_tokens'] if usage['cached_input_tokens'] is not None else '—'} · "
                    f"Chamadas sem contagem: {usage['unknown_calls']}")
+        accumulated = ((usage['elapsed_ms'] or 0) / 1000
+                       if usage['elapsed_ms'] is not None else None)
+        st.caption('Tempo acumulado de inferência: ' +
+                   (duration_text(accumulated)
+                    if accumulated is not None else '—'))
         models = TokenMeter(BASE).by_model(session_id=root.name)
         if models:
             st.dataframe(models, hide_index=True, use_container_width=True)
@@ -597,36 +750,23 @@ with chat_tab:
             prompt_metadata = {}
         if meta['title'] == 'Nova conversa':
             rename_session(root, ' '.join(prompt_display.split())[:72])
-        st.session_state.messages.append(HumanMessage(
+        human_message = HumanMessage(
             content=prompt_content,
             additional_kwargs={
                 **prompt_metadata,
                 **({'display_content': prompt_display} if prompt_display != prompt_content else {}),
-            }))
-        save_messages(root, st.session_state.messages)
+            })
+        submit_human_message(
+            conversation_db, root.name, human_message,
+            config_snapshot={
+                'base_url': base_url.strip(), 'model_id': model.strip(),
+                'temperature': float(temperature), 'max_tokens': int(max_tokens),
+            })
+        st.session_state.messages = load_messages(conversation_db, root.name)
         with st.chat_message('user'):
             st.markdown(prompt_display)
         scroll_to_latest()
-        try:
-            graph = build_agent(root, base_url.strip(), model.strip(), temperature, int(max_tokens))
-            with st.status('Consultando Qwen…', expanded=True) as status:
-                for update in graph.stream({'messages': st.session_state.messages},
-                                           config={'recursion_limit': 24}, stream_mode='updates'):
-                    for node, delta in update.items():
-                        new_messages = delta.get('messages', [])
-                        st.session_state.messages.extend(new_messages)
-                        save_messages(root, st.session_state.messages)
-                        scroll_to_latest()
-                        for message in new_messages:
-                            if isinstance(message, AIMessage) and message.tool_calls:
-                                st.write('Executando ferramenta: ' + ', '.join(c['name'] for c in message.tool_calls))
-                            elif isinstance(message, ToolMessage):
-                                st.write('Resultado da ferramenta recebido.')
-                status.update(label='Turno concluído', state='complete', expanded=False)
-        except Exception as exc:
-            st.session_state.messages.extend(complete_pending_calls(st.session_state.messages))
-            st.session_state.messages.append(AIMessage(content=f'Não foi possível concluir: {exc}'))
-            save_messages(root, st.session_state.messages)
+        st.info('Mensagem persistida. O coordenador processará o turno mesmo se o navegador fechar.')
         st.rerun()
     scroll_to_latest()
 
@@ -674,5 +814,6 @@ with files_tab:
                                file_name=safe_name(session_meta(root)['title']) + '.zip', mime='application/zip')
             st.caption('Clique novamente em Preparar ZIP após gerar novos arquivos.')
     st.download_button('Baixar histórico da conversa',
-                       data=(root / 'conversation.json').read_bytes() if (root / 'conversation.json').exists() else b'[]',
+                       data=json.dumps(messages_to_dict(load_messages(conversation_db, root.name)),
+                                       ensure_ascii=False, indent=2).encode('utf-8'),
                        file_name=safe_name(session_meta(root)['title']) + '-historico.json', mime='application/json')

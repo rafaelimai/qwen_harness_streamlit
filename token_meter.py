@@ -169,12 +169,17 @@ class TokenMeterCallback(BaseCallbackHandler):
     """Converte o lifecycle do LangChain em uma medição por chamada física."""
 
     def __init__(self, meter: TokenMeter, *, session_id: str, model_id: str,
-                 purpose: str = 'agent_runtime', agent_id: str = 'main_agent'):
+                 purpose: str = 'agent_runtime', agent_id: str = 'main_agent',
+                 turn_id: str | None = None, task_id: str | None = None,
+                 cycle_id: str | None = None):
         self.meter = meter
         self.session_id = session_id
         self.model_id = model_id
         self.purpose = purpose
         self.agent_id = agent_id
+        self.turn_id = turn_id
+        self.task_id = task_id
+        self.cycle_id = cycle_id
         self._runs = {}
         self._lock = Lock()
 
@@ -187,6 +192,8 @@ class TokenMeterCallback(BaseCallbackHandler):
         self.meter.start(llm_call_id=call_id, attempt_id=attempt_id,
                          session_id=self.session_id, model_id=self.model_id,
                          purpose=self.purpose, agent_id=self.agent_id,
+                         turn_id=self.turn_id, task_id=self.task_id,
+                         cycle_id=self.cycle_id,
                          started_at=started_at)
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
@@ -220,6 +227,8 @@ class TokenMeterCallback(BaseCallbackHandler):
         self.meter.finish(llm_call_id=call_id, attempt_id=attempt_id,
                           session_id=self.session_id, model_id=self.model_id,
                           purpose=self.purpose, agent_id=self.agent_id,
+                          turn_id=self.turn_id, task_id=self.task_id,
+                          cycle_id=self.cycle_id,
                           status='COMPLETED', usage=usage, usage_source=source,
                           elapsed_ms=(monotonic() - started) * 1000)
 
@@ -231,6 +240,8 @@ class TokenMeterCallback(BaseCallbackHandler):
         self.meter.finish(llm_call_id=call_id, attempt_id=attempt_id,
                           session_id=self.session_id, model_id=self.model_id,
                           purpose=self.purpose, agent_id=self.agent_id,
+                          turn_id=self.turn_id, task_id=self.task_id,
+                          cycle_id=self.cycle_id,
                           status='INCOMPLETE', usage=None, usage_source='unknown',
                           elapsed_ms=(monotonic() - started) * 1000,
                           error=str(error)[:2000])
