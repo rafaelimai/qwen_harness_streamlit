@@ -127,6 +127,7 @@ def test_streamlit_initial_and_chat(tmp_path, monkeypatch):
         app = AppTest.from_file(str(Path(__file__).parent / 'app.py')).run(timeout=30)
         assert not app.exception
         app.chat_input[0].set_value('Olá').run(timeout=30)
+        assert any('Aguardando o Qwen' in item.value for item in app.info)
         process_next_user_turn(JobStore(tmp_path), graph_factory=lambda *a, **kw: FakeGraph())
         app.run(timeout=30)
         assert not app.exception

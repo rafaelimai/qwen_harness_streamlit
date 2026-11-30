@@ -484,6 +484,20 @@ def conversation_sync(root_path: str):
     settings = session_settings(active_root, llm_defaults)
     database = ensure_runtime_conversation(active_root, settings['model'])
     persisted = load_messages(database, active_root.name)
+    active_turns = database.active_turns(active_root.name)
+    running = next((turn for turn in active_turns if turn['status'] == 'running'), None)
+    if running:
+        label = ('Analisando resultado da execução…'
+                 if running.get('turn_kind') == 'job_result' else 'Consultando Qwen…')
+        with st.status(label, expanded=False):
+            st.caption(f"Turno {running['turn_id'][-8:]} · tentativa {running['attempt_number']}")
+    elif active_turns:
+        first = active_turns[0]
+        label = ('Resultado aguardando o Qwen…'
+                 if first.get('turn_kind') == 'job_result' else 'Aguardando o Qwen…')
+        st.info(label)
+    if len(active_turns) > 1:
+        st.caption(f'{len(active_turns) - 1} turno(s) adicional(is) na fila desta conversa.')
     if messages_to_dict(persisted) != messages_to_dict(st.session_state.messages):
         st.session_state.messages = persisted
         st.rerun(scope='app')

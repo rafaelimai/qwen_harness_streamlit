@@ -615,6 +615,15 @@ class ConversationStore:
                 WHERE session_id=? ORDER BY sequence''', (session_id,)).fetchall()
         return [self._decode(row) for row in rows]
 
+    def active_turns(self, session_id: str) -> list[dict]:
+        """Projeta a fila visível da conversa sem conceder autoridade à UI."""
+        with self.db() as db:
+            rows = db.execute('''SELECT * FROM turns WHERE session_id=?
+                AND status IN ('pending','running')
+                ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,
+                         priority,created_at,turn_id''', (session_id,)).fetchall()
+        return [self._decode(row) for row in rows]
+
     def events(self, session_id: str) -> list[dict]:
         """Retorna o log de auditoria na ordem autoritativa do fluxo."""
         with self.db() as db:

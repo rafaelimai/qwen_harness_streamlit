@@ -233,3 +233,15 @@ def test_transient_turn_failure_retries_with_backoff_but_unsafe_failure_does_not
                            retryable=False, at='2026-11-28T10:00:07+00:00')
     assert store.claim_turn(at='2026-11-28T11:00:00+00:00') is None
     assert store.events('conversation-a')[-1]['event_type'] == 'TURN_FAILED'
+
+
+def test_active_turn_projection_orders_running_before_pending(tmp_path):
+    store = make_store(tmp_path)
+    first = store.submit_user_message('conversation-a', 'client-1', {'text': 'A'})
+    claimed = store.claim_turn()
+    second = store.submit_user_message('conversation-a', 'client-2', {'text': 'B'})
+    projected = store.active_turns('conversation-a')
+    assert [(turn['turn_id'], turn['status']) for turn in projected] == [
+        (claimed['turn_id'], 'running'), (second['turn_id'], 'pending')
+    ]
+    assert first['turn_id'] == claimed['turn_id']
