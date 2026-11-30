@@ -1,10 +1,13 @@
 """Persistência transacional de conversas e turnos, independente da interface."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
+
+MAX_TURN_ATTEMPTS = 3
 
 def _now(value=None) -> datetime:
     if value is None:
@@ -72,13 +75,17 @@ class ConversationStore:
                   claimed_at TEXT,
                   finished_at TEXT,
                   error TEXT,
+                  turn_kind TEXT NOT NULL DEFAULT 'human',
+                  priority INTEGER NOT NULL DEFAULT 10,
+                  next_attempt_at TEXT,
+                  retry_allowed INTEGER NOT NULL DEFAULT 1,
                   FOREIGN KEY(session_id) REFERENCES conversations(session_id),
                   FOREIGN KEY(source_message_id) REFERENCES conversation_messages(message_id)
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_running_turn_per_conversation
                   ON turns(session_id) WHERE status='running';
                 CREATE INDEX IF NOT EXISTS ix_turn_claim
-                  ON turns(status, created_at, turn_id);
+                  ON turns(status, priority, created_at, turn_id);
                 CREATE TABLE IF NOT EXISTS conversation_events (
                   event_id TEXT PRIMARY KEY,
                   stream_id TEXT NOT NULL,
@@ -93,7 +100,23 @@ class ConversationStore:
                 );
                 CREATE INDEX IF NOT EXISTS ix_conversation_events_type
                   ON conversation_events(event_type, recorded_at);
+                CREATE TABLE IF NOT EXISTS legacy_conversation_imports (
+                  session_id TEXT PRIMARY KEY,
+                  source_sha256 TEXT NOT NULL,
+                  message_count INTEGER NOT NULL,
+                  imported_at TEXT NOT NULL,
+                  FOREIGN KEY(session_id) REFERENCES conversations(session_id)
+                );
             ''')
+            turn_columns = {row['name'] for row in db.execute('PRAGMA table_info(turns)')}
+            if 'turn_kind' not in turn_columns:
+                db.execute("ALTER TABLE turns ADD COLUMN turn_kind TEXT NOT NULL DEFAULT 'human'")
+            if 'priority' not in turn_columns:
+                db.execute('ALTER TABLE turns ADD COLUMN priority INTEGER NOT NULL DEFAULT 10')
+            if 'next_attempt_at' not in turn_columns:
+                db.execute('ALTER TABLE turns ADD COLUMN next_attempt_at TEXT')
+            if 'retry_allowed' not in turn_columns:
+                db.execute('ALTER TABLE turns ADD COLUMN retry_allowed INTEGER NOT NULL DEFAULT 1')
 
     @contextmanager
     def db(self):
@@ -170,6 +193,54 @@ class ConversationStore:
                     producer='conversation_store', idempotency_key='conversation:' + session_id,
                     payload={'selected_model_id': model_id}, recorded_at=timestamp)
             row = db.execute('SELECT * FROM conversations WHERE session_id=?',
+                             (session_id,)).fetchone()
+        return dict(row)
+
+    def import_legacy_messages(self, session_id: str, serialized_messages: list[dict]) -> dict:
+        """Importa `conversation.json` uma única vez sem alterá-lo.
+
+        A importação só é aceita antes de qualquer mensagem autoritativa. Repetir
+        o mesmo conteúdo é idempotente; apresentar outro digest é conflito.
+        """
+        encoded = _json(serialized_messages)
+        digest = sha256(encoded.encode('utf-8')).hexdigest()
+        timestamp = _now().isoformat()
+        roles = {'human': 'user', 'ai': 'assistant', 'system': 'system', 'tool': 'tool'}
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            conversation = db.execute(
+                'SELECT * FROM conversations WHERE session_id=?', (session_id,)).fetchone()
+            if conversation is None:
+                raise ValueError('Conversa inexistente.')
+            previous = db.execute('''SELECT * FROM legacy_conversation_imports
+                WHERE session_id=?''', (session_id,)).fetchone()
+            if previous:
+                if previous['source_sha256'] != digest:
+                    raise ValueError('O histórico legado mudou depois da importação.')
+                return dict(previous)
+            count = db.execute('''SELECT COUNT(*) FROM conversation_messages
+                WHERE session_id=?''', (session_id,)).fetchone()[0]
+            if count:
+                raise RuntimeError('A conversa já possui mensagens autoritativas.')
+            for sequence, item in enumerate(serialized_messages, 1):
+                if not isinstance(item, dict) or item.get('type') not in roles:
+                    raise ValueError('Mensagem legada inválida.')
+                db.execute('''INSERT INTO conversation_messages
+                    (message_id,session_id,sequence,role,payload,created_at)
+                    VALUES (?,?,?,?,?,?)''',
+                    ('legacy_' + digest[:16] + f'_{sequence}', session_id, sequence,
+                     roles[item['type']], _json(item), timestamp))
+            db.execute('''INSERT INTO legacy_conversation_imports
+                (session_id,source_sha256,message_count,imported_at) VALUES (?,?,?,?)''',
+                (session_id, digest, len(serialized_messages), timestamp))
+            db.execute('''UPDATE conversations SET revision=revision+1,updated_at=?
+                WHERE session_id=?''', (timestamp, session_id))
+            self._append_event(
+                db, session_id=session_id, event_type='LEGACY_HISTORY_IMPORTED',
+                producer='conversation_migration', idempotency_key='legacy:' + digest,
+                payload={'source_sha256': digest, 'message_count': len(serialized_messages)},
+                recorded_at=timestamp)
+            row = db.execute('SELECT * FROM legacy_conversation_imports WHERE session_id=?',
                              (session_id,)).fetchone()
         return dict(row)
 
@@ -256,6 +327,56 @@ class ConversationStore:
                 WHERE m.message_id=?''', (message_id,)).fetchone()
         return self._decode(row)
 
+    def submit_structural_event(self, session_id: str, event_key: str, payload,
+                                *, config_snapshot: dict | None = None) -> dict:
+        """Cria turno prioritário para um resultado de job, sem agrupá-lo ao humano."""
+        if not event_key:
+            raise ValueError('event_key é obrigatório.')
+        encoded = _json(payload)
+        timestamp = _now().isoformat()
+        client_key = 'structural:' + event_key
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            conversation = db.execute(
+                'SELECT * FROM conversations WHERE session_id=?', (session_id,)).fetchone()
+            if conversation is None:
+                raise ValueError('Conversa inexistente.')
+            existing = db.execute('''SELECT m.*,t.status,t.model_id,t.config_snapshot
+                FROM conversation_messages m JOIN turns t ON t.turn_id=m.turn_id
+                WHERE m.session_id=? AND m.client_message_id=?''',
+                (session_id, client_key)).fetchone()
+            if existing:
+                if existing['payload'] != encoded:
+                    raise ValueError('Evento estrutural reutilizado com payload diferente.')
+                return self._decode(existing)
+            sequence = db.execute('''SELECT COALESCE(MAX(sequence),0)+1
+                FROM conversation_messages WHERE session_id=?''', (session_id,)).fetchone()[0]
+            message_id = 'message_' + uuid4().hex
+            turn_id = 'turn_' + uuid4().hex
+            snapshot = dict(config_snapshot or {})
+            snapshot['model_id'] = conversation['selected_model_id']
+            db.execute('''INSERT INTO conversation_messages
+                (message_id,session_id,sequence,role,payload,turn_id,client_message_id,created_at)
+                VALUES (?,?,?,'system',?,?,?,?)''',
+                (message_id, session_id, sequence, encoded, turn_id, client_key, timestamp))
+            db.execute('''INSERT INTO turns
+                (turn_id,session_id,source_message_id,status,model_id,config_snapshot,
+                 created_at,turn_kind,priority)
+                VALUES (?,?,?,'pending',?,?,?,'job_result',0)''',
+                (turn_id, session_id, message_id, conversation['selected_model_id'],
+                 _json(snapshot), timestamp))
+            self._append_event(
+                db, session_id=session_id, event_type='STRUCTURAL_TURN_QUEUED',
+                producer='turn_coordinator', idempotency_key=client_key,
+                payload={'message_id': message_id, 'turn_id': turn_id, 'event_key': event_key},
+                recorded_at=timestamp)
+            db.execute('''UPDATE conversations SET revision=revision+1,updated_at=?
+                WHERE session_id=?''', (timestamp, session_id))
+            row = db.execute('''SELECT m.*,t.status,t.model_id,t.config_snapshot
+                FROM conversation_messages m JOIN turns t ON t.turn_id=m.turn_id
+                WHERE m.message_id=?''', (message_id,)).fetchone()
+        return self._decode(row)
+
     def turn_messages(self, turn_id: str) -> list[dict]:
         """Lista, em ordem, todas as entradas agrupadas no mesmo turno."""
         with self.db() as db:
@@ -263,30 +384,54 @@ class ConversationStore:
                 WHERE turn_id=? ORDER BY sequence''', (turn_id,)).fetchall()
         return [self._decode(row) for row in rows]
 
-    def claim_turn(self, *, at=None, lease_seconds: int = 1800) -> dict | None:
+    def execution_messages(self, turn_id: str) -> list[dict]:
+        """Projeta somente histórico concluído e entradas do turno reivindicado."""
+        with self.db() as db:
+            turn = db.execute('SELECT session_id FROM turns WHERE turn_id=?',
+                              (turn_id,)).fetchone()
+            if turn is None:
+                raise ValueError('Turno inexistente.')
+            rows = db.execute('''SELECT m.* FROM conversation_messages m
+                LEFT JOIN turns owner ON owner.turn_id=m.turn_id
+                WHERE m.session_id=? AND (
+                  m.turn_id IS NULL OR m.turn_id=? OR owner.status='completed')
+                ORDER BY m.sequence''', (turn['session_id'], turn_id)).fetchall()
+        return [self._decode(row) for row in rows]
+
+    def claim_turn(self, *, at=None, lease_seconds: int = 1800,
+                   turn_id: str | None = None, turn_kind: str | None = None) -> dict | None:
         """Reivindica um turno elegível sem permitir dois ativos na conversa."""
         current = _now(at)
         expires = current + timedelta(seconds=lease_seconds)
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT t.* FROM turns t
-                WHERE (t.status='pending' OR
+            target_clause = ' AND t.turn_id=?' if turn_id else ''
+            parameters = [current.isoformat(), current.isoformat(), current.isoformat()]
+            if turn_id:
+                parameters.append(turn_id)
+            if turn_kind:
+                target_clause += ' AND t.turn_kind=?'
+                parameters.append(turn_kind)
+            row = db.execute(f'''SELECT t.* FROM turns t
+                WHERE ((t.status='pending' AND
+                         (t.next_attempt_at IS NULL OR t.next_attempt_at<=?)) OR
                        (t.status='running' AND t.lease_expires_at<=?))
                   AND NOT EXISTS (SELECT 1 FROM turns active
                     WHERE active.session_id=t.session_id AND active.status='running'
                       AND active.turn_id<>t.turn_id AND active.lease_expires_at>?)
-                ORDER BY t.created_at,t.turn_id LIMIT 1''',
-                (current.isoformat(), current.isoformat())).fetchone()
+                  {target_clause}
+                ORDER BY t.priority,t.created_at,t.turn_id LIMIT 1''', parameters).fetchone()
             if row is None:
                 return None
             token = uuid4().hex
             changed = db.execute('''UPDATE turns SET status='running',
                 attempt_number=attempt_number+1,fencing_token=?,claimed_at=?,
-                lease_expires_at=?,finished_at=NULL,error=NULL
-                WHERE turn_id=? AND (status='pending' OR
+                lease_expires_at=?,finished_at=NULL,error=NULL,next_attempt_at=NULL
+                WHERE turn_id=? AND ((status='pending' AND
+                  (next_attempt_at IS NULL OR next_attempt_at<=?)) OR
                   (status='running' AND lease_expires_at<=?))''',
                 (token, current.isoformat(), expires.isoformat(), row['turn_id'],
-                 current.isoformat()))
+                 current.isoformat(), current.isoformat()))
             if changed.rowcount != 1:
                 return None
             claimed = db.execute('SELECT * FROM turns WHERE turn_id=?',
@@ -302,6 +447,97 @@ class ConversationStore:
                     'lease_expires_at': claimed['lease_expires_at'],
                 }, recorded_at=current.isoformat())
         return self._decode(claimed)
+
+    def fail_turn(self, turn_id: str, token: str, error: str, *, at=None,
+                  retryable: bool = True) -> bool:
+        """Encerra somente a tentativa que ainda detém autoridade sobre o turno."""
+        timestamp = _now(at).isoformat()
+        with self.db() as db:
+            current = db.execute('''SELECT * FROM turns WHERE turn_id=?
+                AND status='running' AND fencing_token=?''', (turn_id, token)).fetchone()
+            if current is None:
+                return False
+            should_retry = (retryable and current['retry_allowed']
+                            and current['attempt_number'] < MAX_TURN_ATTEMPTS)
+            status = 'pending' if should_retry else 'failed'
+            next_attempt = ((_now(at) + timedelta(
+                seconds=5 * (2 ** max(current['attempt_number'] - 1, 0)))).isoformat()
+                if should_retry else None)
+            changed = db.execute('''UPDATE turns SET status=?,finished_at=?,
+                lease_expires_at=NULL,error=?,next_attempt_at=?,retry_allowed=?
+                WHERE turn_id=? AND status='running' AND fencing_token=?''',
+                (status, timestamp, error[:2000], next_attempt, int(retryable),
+                 turn_id, token))
+            if changed.rowcount:
+                turn = db.execute('SELECT session_id,attempt_number FROM turns WHERE turn_id=?',
+                                  (turn_id,)).fetchone()
+                self._append_event(
+                    db, session_id=turn['session_id'],
+                    event_type=('TURN_RETRY_SCHEDULED' if should_retry else 'TURN_FAILED'),
+                    producer='turn_coordinator',
+                    idempotency_key=f"fail:{turn_id}:{turn['attempt_number']}",
+                    payload={'turn_id': turn_id, 'attempt_number': turn['attempt_number'],
+                             'error': error[:2000]}, recorded_at=timestamp)
+        return changed.rowcount == 1
+
+    def control_job_result(self, session_id: str, job_id: str, action: str,
+                           *, at=None) -> int:
+        """Preempta turnos estruturais por comando humano explícito e auditável."""
+        if action not in ('cancel', 'pause', 'dismiss'):
+            raise ValueError('Ação de controle inválida.')
+        timestamp = _now(at).isoformat()
+        affected = []
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute('''SELECT * FROM turns WHERE session_id=?
+                AND turn_kind='job_result' AND status IN ('pending','running')''',
+                (session_id,)).fetchall()
+            for row in rows:
+                snapshot = json.loads(row['config_snapshot'])
+                if snapshot.get('job_id') != job_id:
+                    continue
+                changed = db.execute('''UPDATE turns SET status='cancelled',finished_at=?,
+                    lease_expires_at=NULL,error=? WHERE turn_id=?
+                    AND status IN ('pending','running')''',
+                    (timestamp, f'Controle humano: {action}', row['turn_id']))
+                if changed.rowcount:
+                    affected.append(row['turn_id'])
+                    self._append_event(
+                        db, session_id=session_id, event_type='TURN_CONTROLLED',
+                        producer='human_control',
+                        idempotency_key=f"control:{row['turn_id']}:{action}",
+                        payload={'turn_id': row['turn_id'], 'job_id': job_id,
+                                 'action': action}, recorded_at=timestamp)
+        return len(affected)
+
+    def supersede_job_result_attempts(self, session_id: str, job_id: str,
+                                      current_attempt: int, *, at=None) -> int:
+        """Invalida somente tentativas estruturais anteriores ao fencing atual."""
+        timestamp = _now(at).isoformat()
+        affected = 0
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute('''SELECT * FROM turns WHERE session_id=?
+                AND turn_kind='job_result' AND status IN ('pending','running')''',
+                (session_id,)).fetchall()
+            for row in rows:
+                snapshot = json.loads(row['config_snapshot'])
+                if (snapshot.get('job_id') != job_id
+                        or int(snapshot.get('continuation_attempt', 0)) >= current_attempt):
+                    continue
+                changed = db.execute('''UPDATE turns SET status='cancelled',finished_at=?,
+                    lease_expires_at=NULL,error='Tentativa estrutural substituída.'
+                    WHERE turn_id=? AND status IN ('pending','running')''',
+                    (timestamp, row['turn_id']))
+                affected += changed.rowcount
+                if changed.rowcount:
+                    self._append_event(
+                        db, session_id=session_id, event_type='TURN_SUPERSEDED',
+                        producer='turn_coordinator',
+                        idempotency_key=f"supersede:{row['turn_id']}:{current_attempt}",
+                        payload={'turn_id': row['turn_id'], 'job_id': job_id,
+                                 'new_attempt': current_attempt}, recorded_at=timestamp)
+        return affected
 
     def renew_turn(self, turn_id: str, token: str, *, at=None,
                    lease_seconds: int = 1800) -> bool:

@@ -442,11 +442,14 @@ def make_tools(root: Path, reviewer=None, runtime_context: dict | None = None):
             save_markdown, run_python, get_job_status, cancel_job, ask_user]
 
 
-def build_agent(root: Path, base_url: str, model: str, temperature: float, max_tokens: int):
+def build_agent(root: Path, base_url: str, model: str, temperature: float, max_tokens: int,
+                *, turn_id: str | None = None, task_id: str | None = None,
+                purpose: str = 'agent_response'):
     """Monta e compila o grafo do agente para uma conversa e um modelo local."""
     runtime_context = {}
     usage_callback = TokenMeterCallback(TokenMeter(root.parent), session_id=root.name,
-                                        model_id=model)
+                                        model_id=model, turn_id=turn_id, task_id=task_id,
+                                        purpose=purpose)
     raw_llm = ChatOpenAI(base_url=base_url, api_key='local', model=model,
                          temperature=temperature, max_tokens=max_tokens,
                          timeout=1800, max_retries=0, callbacks=[usage_callback],

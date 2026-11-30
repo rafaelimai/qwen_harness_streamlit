@@ -120,6 +120,14 @@ class JobStore:
                   next_attempt_at TEXT, dismissed_at TEXT,
                   FOREIGN KEY(job_id) REFERENCES jobs(id)
                 );
+                CREATE TABLE IF NOT EXISTS legacy_continuation_dispositions (
+                  legacy_continuation_id TEXT PRIMARY KEY,
+                  job_id TEXT,
+                  legacy_state TEXT NOT NULL,
+                  disposition TEXT NOT NULL,
+                  reason TEXT NOT NULL,
+                  recorded_at TEXT NOT NULL
+                );
             ''')
             continuation_columns = {
                 row['name'] for row in db.execute('PRAGMA table_info(continuation_requests)')
@@ -147,6 +155,23 @@ class JobStore:
                       FOREIGN KEY(job_id) REFERENCES jobs(id)
                     );
                 ''')
+            legacy_exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='continuation_requests_legacy_v1'").fetchone()
+            if legacy_exists:
+                legacy_columns = {
+                    row['name'] for row in db.execute(
+                        'PRAGMA table_info(continuation_requests_legacy_v1)')
+                }
+                if {'continuation_id', 'job_id', 'state'} <= legacy_columns:
+                    timestamp = now()
+                    db.execute('''INSERT OR IGNORE INTO legacy_continuation_dispositions
+                        (legacy_continuation_id,job_id,legacy_state,disposition,reason,recorded_at)
+                        SELECT continuation_id,job_id,state,'dismissed',
+                          'Migração autorizada: continuações legadas não serão executadas.',?
+                        FROM continuation_requests_legacy_v1
+                        WHERE state IN ('RESUME_PENDING','PENDING','RUNNING','FAILED')''',
+                        (timestamp,))
             continuation_columns = {
                 row['name'] for row in db.execute('PRAGMA table_info(continuation_requests)')
             }
@@ -420,7 +445,7 @@ class JobStore:
                                    (row['id'],)).fetchone())
 
     def finish_continuation(self, continuation_id: str, token: str, *, error: str | None = None,
-                            at=None):
+                            at=None, retryable: bool = True):
         """Confirma a continuação somente se a tentativa ainda detiver o fencing token."""
         current = instant(at)
         with self.db() as db:
@@ -431,13 +456,24 @@ class JobStore:
                 return False
             status = 'failed' if error else 'completed'
             next_attempt = None
-            if error and row['attempt_number'] < MAX_CONTINUATION_ATTEMPTS:
+            if error and retryable and row['attempt_number'] < MAX_CONTINUATION_ATTEMPTS:
                 delay_seconds = 5 * (2 ** max(row['attempt_number'] - 1, 0))
                 next_attempt = (current + timedelta(seconds=delay_seconds)).isoformat()
             changed = db.execute('''UPDATE continuation_requests SET status=?, finished_at=?,
                 error=?, lease_expires_at=NULL,next_attempt_at=?
                 WHERE id=? AND active_token=? AND status='running' ''',
                 (status, current.isoformat(), error, next_attempt, continuation_id, token))
+        return changed.rowcount == 1
+
+    def release_continuation(self, continuation_id: str, token: str, *, delay_seconds: int = 1):
+        """Devolve claim sem contabilizar falha quando a conversa ainda está ocupada."""
+        next_attempt = (instant() + timedelta(seconds=delay_seconds)).isoformat()
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status='pending',
+                active_token=NULL,lease_expires_at=NULL,next_attempt_at=?,
+                attempt_number=MAX(attempt_number-1,0)
+                WHERE id=? AND active_token=? AND status='running' ''',
+                (next_attempt, continuation_id, token))
         return changed.rowcount == 1
 
     def retry_continuation(self, root: Path, job_id: str):
@@ -461,6 +497,41 @@ class JobStore:
                 WHERE job_id=? AND session_id=? AND status='failed' ''',
                 (timestamp, job_id, session_id))
         return changed.rowcount == 1
+
+    def control_continuation(self, root: Path, job_id: str, action: str):
+        """Aplica pausar/dispensar por comando estruturado da interface."""
+        if action not in ('pause', 'dismiss'):
+            raise ValueError('Ação de controle inválida.')
+        session_id = self.session(root)
+        status = 'paused' if action == 'pause' else 'dismissed'
+        timestamp = now()
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status=?,
+                dismissed_at=CASE WHEN ?='dismiss' THEN ? ELSE dismissed_at END,
+                next_attempt_at=NULL,lease_expires_at=NULL,active_token=NULL
+                WHERE job_id=? AND session_id=?
+                  AND status IN ('pending','running','failed')''',
+                (status, action, timestamp, job_id, session_id))
+            row = db.execute('''SELECT * FROM continuation_requests
+                WHERE job_id=? AND session_id=?''', (job_id, session_id)).fetchone()
+        return dict(row) if changed.rowcount else None
+
+    def resume_continuation(self, root: Path, job_id: str):
+        """Retoma uma continuação pausada por decisão humana."""
+        session_id = self.session(root)
+        with self.db() as db:
+            changed = db.execute('''UPDATE continuation_requests SET status='pending',
+                next_attempt_at=NULL,error=NULL,active_token=NULL,lease_expires_at=NULL
+                WHERE job_id=? AND session_id=? AND status='paused' ''',
+                (job_id, session_id))
+        return changed.rowcount == 1
+
+    def legacy_continuation_dispositions(self):
+        """Lista decisões auditáveis aplicadas à antiga fila de continuações."""
+        with self.db() as db:
+            return [dict(row) for row in db.execute('''
+                SELECT * FROM legacy_continuation_dispositions
+                ORDER BY recorded_at,legacy_continuation_id''')]
 
     def continuation_for_job(self, root: Path, job_id: str):
         """Consulta a continuação de uma tarefa pertencente à conversa."""

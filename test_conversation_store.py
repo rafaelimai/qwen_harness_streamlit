@@ -177,3 +177,59 @@ def test_client_message_key_is_scoped_to_conversation(tmp_path):
     assert first['turn_id'] != second['turn_id']
     assert store.events('conversation-a')[-1]['event_type'] == 'USER_MESSAGE_ACCEPTED'
     assert store.events('conversation-b')[-1]['event_type'] == 'USER_MESSAGE_ACCEPTED'
+
+
+def test_legacy_import_is_idempotent_and_json_is_not_authoritative(tmp_path):
+    store = make_store(tmp_path)
+    legacy = [{'type': 'human', 'data': {'content': 'Legado'}}]
+    first = store.import_legacy_messages('conversation-a', legacy)
+    repeated = store.import_legacy_messages('conversation-a', legacy)
+    assert repeated['source_sha256'] == first['source_sha256']
+    assert store.messages('conversation-a')[0]['payload'] == legacy[0]
+    with pytest.raises(ValueError, match='mudou'):
+        store.import_legacy_messages(
+            'conversation-a', [{'type': 'human', 'data': {'content': 'Alterado'}}])
+
+
+def test_job_result_has_priority_over_pending_human_turn(tmp_path):
+    store = make_store(tmp_path)
+    human = store.submit_user_message('conversation-a', 'client-1', {'text': 'Depois'})
+    structural = store.submit_structural_event(
+        'conversation-a', 'job-result-1', {'type': 'system', 'data': {'content': 'Resultado'}},
+        config_snapshot={'job_id': 'job-1'})
+    claimed = store.claim_turn()
+    assert claimed['turn_id'] == structural['turn_id']
+    assert claimed['turn_kind'] == 'job_result'
+    assert claimed['turn_id'] != human['turn_id']
+    execution = store.execution_messages(claimed['turn_id'])
+    assert [message['message_id'] for message in execution] == [structural['message_id']]
+
+
+def test_structured_control_preempts_job_result_but_not_human_turn(tmp_path):
+    store = make_store(tmp_path)
+    human = store.submit_user_message('conversation-a', 'client-1', {'text': 'Humana'})
+    structural = store.submit_structural_event(
+        'conversation-a', 'job-result-1', {'type': 'system', 'data': {'content': 'Resultado'}},
+        config_snapshot={'job_id': 'job-1'})
+    assert store.control_job_result('conversation-a', 'job-1', 'pause') == 1
+    claimed = store.claim_turn()
+    assert claimed['turn_id'] == human['turn_id']
+    events = store.events('conversation-a')
+    assert events[-2]['event_type'] == 'TURN_CONTROLLED'
+    assert structural['turn_id'] == events[-2]['payload']['turn_id']
+
+
+def test_transient_turn_failure_retries_with_backoff_but_unsafe_failure_does_not(tmp_path):
+    store = make_store(tmp_path)
+    submitted = store.submit_user_message('conversation-a', 'client-1', {'text': 'A'})
+    first = store.claim_turn(at='2026-11-28T10:00:00+00:00')
+    assert store.fail_turn(first['turn_id'], first['fencing_token'], 'temporário',
+                           at='2026-11-28T10:00:01+00:00')
+    assert store.claim_turn(at='2026-11-28T10:00:05+00:00') is None
+    second = store.claim_turn(at='2026-11-28T10:00:06+00:00')
+    assert second['turn_id'] == submitted['turn_id']
+    assert second['attempt_number'] == 2
+    assert store.fail_turn(second['turn_id'], second['fencing_token'], 'efeito incerto',
+                           retryable=False, at='2026-11-28T10:00:07+00:00')
+    assert store.claim_turn(at='2026-11-28T11:00:00+00:00') is None
+    assert store.events('conversation-a')[-1]['event_type'] == 'TURN_FAILED'
