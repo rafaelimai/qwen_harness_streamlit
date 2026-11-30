@@ -5,6 +5,7 @@ import mimetypes
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -129,6 +130,28 @@ st.session_state.messages = load_messages(conversation_db, root.name)
 store = JobStore(BASE)
 
 
+def duration_text(seconds: float) -> str:
+    """Formata uma duração sem esconder horas nem segundos."""
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f'{hours}h {minutes:02d}min {seconds:02d}s'
+    if minutes:
+        return f'{minutes}min {seconds:02d}s'
+    return f'{seconds}s'
+
+
+def elapsed_text(started_at: str | None) -> str:
+    """Formata tempo decorrido a partir de instante UTC persistido."""
+    if not started_at:
+        return 'tempo desconhecido'
+    started = datetime.fromisoformat(started_at)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return duration_text((datetime.now(timezone.utc) - started).total_seconds())
+
+
 @st.fragment(run_every='2s')
 def global_qwen_activity(base_path: str, current_session_id: str):
     """Mostra inferências de qualquer conversa, independentemente da aba aberta."""
@@ -149,7 +172,7 @@ def global_qwen_activity(base_path: str, current_session_id: str):
                 detail = f'Analisando resultado de `{job_id or "job desconhecido"}` · {location}'
             else:
                 detail = f'Respondendo a uma mensagem · {location}'
-            st.caption(detail)
+            st.caption(detail + ' · decorrido ' + elapsed_text(turn.get('claimed_at')))
 
 with st.sidebar:
     st.title('🧪 Qwen · Homelab')
@@ -514,12 +537,14 @@ def conversation_sync(root_path: str):
         label = ('Analisando resultado da execução…'
                  if running.get('turn_kind') == 'job_result' else 'Consultando Qwen…')
         with st.status(label, expanded=False):
-            st.caption(f"Turno {running['turn_id'][-8:]} · tentativa {running['attempt_number']}")
+            st.caption(
+                f"Turno {running['turn_id'][-8:]} · tentativa {running['attempt_number']} "
+                f"· decorrido {elapsed_text(running.get('claimed_at'))}")
     elif active_turns:
         first = active_turns[0]
         label = ('Resultado aguardando o Qwen…'
                  if first.get('turn_kind') == 'job_result' else 'Aguardando o Qwen…')
-        st.info(label)
+        st.info(label + ' Tempo em fila: ' + elapsed_text(first.get('created_at')) + '.')
     if len(active_turns) > 1:
         st.caption(f'{len(active_turns) - 1} turno(s) adicional(is) na fila desta conversa.')
     # Avisos de job são projeções: seu texto muda quando o banco muda, mesmo
@@ -582,6 +607,11 @@ with chat_tab:
         token_cols[3].metric('Chamadas', usage['calls'])
         st.caption(f"Cache de entrada: {usage['cached_input_tokens'] if usage['cached_input_tokens'] is not None else '—'} · "
                    f"Chamadas sem contagem: {usage['unknown_calls']}")
+        accumulated = ((usage['elapsed_ms'] or 0) / 1000
+                       if usage['elapsed_ms'] is not None else None)
+        st.caption('Tempo acumulado de inferência: ' +
+                   (duration_text(accumulated)
+                    if accumulated is not None else '—'))
         models = TokenMeter(BASE).by_model(session_id=root.name)
         if models:
             st.dataframe(models, hide_index=True, use_container_width=True)
