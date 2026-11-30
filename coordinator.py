@@ -1,53 +1,147 @@
-"""Consome continuações de jobs fora do processo Streamlit."""
+"""Executa turnos persistidos e continuações fora do processo Streamlit."""
 import argparse
-import json
 import os
 from pathlib import Path
+import threading
 import time
 
-from langchain_core.messages import SystemMessage, messages_from_dict
+from langchain_core.messages import SystemMessage
 
-from agente import build_agent, complete_pending_calls
+from agente import build_agent
+from conversation_runtime import (commit_messages, ensure_runtime_conversation,
+                                  load_turn_messages, submit_job_result)
+from conversation_store import ConversationStore
 from jobs import JobStore
-from storage import save_messages, session_settings
+from storage import session_settings
 
 
-def load_messages(root: Path):
-    """Carrega o histórico persistido de uma conversa."""
-    path = root / 'conversation.json'
-    if not path.exists():
-        return []
-    return messages_from_dict(json.loads(path.read_text(encoding='utf-8')))
+DEFAULTS = {
+    'base_url': os.environ.get('LLAMA_BASE_URL', 'http://127.0.0.1:8080/v1'),
+    'model': os.environ.get('LLAMA_MODEL', 'qwen'),
+    'temperature': 0.2,
+    'max_tokens': 4096,
+}
+RETRY_SAFE_TOOLS = {'list_files', 'read_file', 'search_files', 'get_job_status'}
+
+
+class NonRetryableTurnError(RuntimeError):
+    """A tentativa observou efeito de ferramenta que não pode ser repetido."""
+
+
+def _settings(root: Path, snapshot: dict | None = None) -> dict:
+    """O snapshot do turno prevalece sobre mudanças posteriores da sessão."""
+    saved = session_settings(root, DEFAULTS)
+    snapshot = snapshot or {}
+    return {
+        'base_url': snapshot.get('base_url', saved['base_url']),
+        'model': snapshot.get('model_id', snapshot.get('model', saved['model'])),
+        'temperature': float(snapshot.get('temperature', saved['temperature'])),
+        'max_tokens': int(snapshot.get('max_tokens', saved['max_tokens'])),
+    }
+
+
+def process_turn(conversations, root: Path, turn: dict, graph_factory=build_agent,
+                 *, renew_interval: float = 30):
+    """Gera mensagens candidatas e as publica em um único commit cercado."""
+    settings = _settings(root, turn.get('config_snapshot'))
+    messages = load_turn_messages(conversations, turn['turn_id'])
+    graph = graph_factory(root, settings['base_url'], settings['model'],
+                          settings['temperature'], settings['max_tokens'],
+                          turn_id=turn['turn_id'],
+                          task_id=turn['config_snapshot'].get('job_id'),
+                          purpose=('job_result_analysis'
+                                   if turn.get('turn_kind') == 'job_result'
+                                   else 'agent_response'))
+    candidates = []
+    stopped = threading.Event()
+    authority_lost = threading.Event()
+
+    def renew():
+        while not stopped.wait(renew_interval):
+            if not conversations.renew_turn(turn['turn_id'], turn['fencing_token']):
+                authority_lost.set()
+                return
+
+    heartbeat = threading.Thread(target=renew, daemon=True)
+    heartbeat.start()
+    try:
+        for update in graph.stream({'messages': messages}, config={'recursion_limit': 24},
+                                   stream_mode='updates'):
+            if authority_lost.is_set():
+                raise RuntimeError('Autoridade do turno perdida durante a execução.')
+            for delta in update.values():
+                candidates.extend(delta.get('messages', []))
+    except Exception as exc:
+        unsafe = sorted({message.name for message in candidates
+                         if getattr(message, 'type', None) == 'tool'
+                         and getattr(message, 'name', None) not in RETRY_SAFE_TOOLS})
+        if unsafe:
+            raise NonRetryableTurnError(
+                'Falha após ferramenta sem retry automático: ' + ', '.join(unsafe)) from exc
+        raise
+    finally:
+        stopped.set()
+        heartbeat.join(timeout=1)
+    if authority_lost.is_set():
+        raise RuntimeError('Autoridade do turno perdida antes do commit.')
+    if not commit_messages(conversations, turn['turn_id'], turn['fencing_token'], candidates):
+        raise RuntimeError('Commit rejeitado: tentativa obsoleta.')
+    return candidates
 
 
 def process_continuation(store: JobStore, request: dict, graph_factory=build_agent):
-    """Retoma uma conversa a partir de um evento estrutural de resultado disponível."""
+    """Converte resultado de job em turno estrutural prioritário e cercado."""
     root = store.base / request['session_id']
     job = store.get(root, request['job_id'])
-    settings = session_settings(root, {
-        'base_url': os.environ.get('LLAMA_BASE_URL', 'http://127.0.0.1:8080/v1'),
-        'model': os.environ.get('LLAMA_MODEL', 'qwen'),
-        'temperature': 0.2,
-        'max_tokens': 4096,
-    })
-    messages = load_messages(root)
-    messages.extend(complete_pending_calls(messages))
-    messages.append(SystemMessage(content=(
+    settings = session_settings(root, DEFAULTS)
+    conversations = ensure_runtime_conversation(root, settings['model'])
+    attempt_number = int(request.get('attempt_number', 1))
+    # Um novo fencing token da outbox torna tentativas estruturais anteriores
+    # deste job obsoletas antes que a nova seja criada.
+    conversations.supersede_job_result_attempts(
+        root.name, job['job_id'], attempt_number)
+    message = SystemMessage(content=(
         'JOB_RESULT_AVAILABLE (evento estrutural, não é mensagem do usuário): '
         f'job_id={job["job_id"]}; status={job["status"]}; '
         f'result_version_id={request["result_version_id"]}. '
         'Consulte get_job_status, analise logs, validação e artefatos, e informe o resultado. '
-        'Não repita a execução nem crie outra tarefa sem necessidade explícita.')))
-    save_messages(root, messages)
-    graph = graph_factory(root, settings['base_url'], settings['model'],
-                          float(settings['temperature']), int(settings['max_tokens']))
-    for update in graph.stream({'messages': messages}, config={'recursion_limit': 24},
-                               stream_mode='updates'):
-        for delta in update.values():
-            new_messages = delta.get('messages', [])
-            if new_messages:
-                messages.extend(new_messages)
-                save_messages(root, messages)
+        'Não repita a execução nem crie outra tarefa sem necessidade explícita.'))
+    submitted = submit_job_result(
+        conversations, root.name,
+        f"{request['id']}:attempt:{attempt_number}", message,
+        config_snapshot={
+            'base_url': settings['base_url'], 'model_id': settings['model'],
+            'temperature': settings['temperature'], 'max_tokens': settings['max_tokens'],
+            'job_id': job['job_id'], 'continuation_attempt': attempt_number,
+        })
+    turn = conversations.claim_turn(turn_id=submitted['turn_id'])
+    if turn is None:
+        return False
+    try:
+        process_turn(conversations, root, turn, graph_factory)
+    except Exception as exc:
+        conversations.fail_turn(
+            turn['turn_id'], turn['fencing_token'], str(exc),
+            retryable=False)  # a outbox da continuação controla suas tentativas
+        raise
+    return True
+
+
+def process_next_user_turn(store: JobStore, graph_factory=build_agent):
+    """Processa mensagem comum somente quando não há resultado prioritário."""
+    conversations = ConversationStore(store.base)
+    turn = conversations.claim_turn(turn_kind='human')
+    if turn is None:
+        return False
+    root = store.base / turn['session_id']
+    try:
+        process_turn(conversations, root, turn, graph_factory)
+    except Exception as exc:
+        conversations.fail_turn(
+            turn['turn_id'], turn['fencing_token'], str(exc),
+            retryable=not isinstance(exc, NonRetryableTurnError))
+        raise
+    return True
 
 
 def main():
@@ -59,19 +153,29 @@ def main():
     while True:
         store.reconcile_continuations()
         request = store.claim_continuation()
+        worked = False
         if request:
             print(f"Retomando {request['job_id']} em {request['session_id']}", flush=True)
             try:
-                process_continuation(store, request)
+                worked = process_continuation(store, request)
             except Exception as exc:
-                store.finish_continuation(request['id'], request['active_token'],
-                                          error=str(exc)[:2000])
+                store.finish_continuation(
+                    request['id'], request['active_token'], error=str(exc)[:2000],
+                    retryable=not isinstance(exc, NonRetryableTurnError))
                 print(f"Continuação {request['id']} falhou: {exc}", flush=True)
             else:
-                store.finish_continuation(request['id'], request['active_token'])
+                if worked:
+                    store.finish_continuation(request['id'], request['active_token'])
+                else:
+                    store.release_continuation(request['id'], request['active_token'])
+        else:
+            try:
+                worked = process_next_user_turn(store)
+            except Exception as exc:
+                print(f'Turno de conversa falhou: {exc}', flush=True)
         if args.once:
             return
-        if not request:
+        if not worked:
             time.sleep(1)
 
 

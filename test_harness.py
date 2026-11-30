@@ -7,6 +7,8 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from storage import create_session, inside, artifacts
 from ingestao import build_ingestion
 from agente import build_agent, complete_pending_calls, make_tools
+from coordinator import process_next_user_turn
+from jobs import JobStore
 
 
 def test_containment(tmp_path):
@@ -125,6 +127,9 @@ def test_streamlit_initial_and_chat(tmp_path, monkeypatch):
         app = AppTest.from_file(str(Path(__file__).parent / 'app.py')).run(timeout=30)
         assert not app.exception
         app.chat_input[0].set_value('Olá').run(timeout=30)
+        assert any('Aguardando o Qwen' in item.value for item in app.info)
+        process_next_user_turn(JobStore(tmp_path), graph_factory=lambda *a, **kw: FakeGraph())
+        app.run(timeout=30)
         assert not app.exception
         assert any('Qwen conectado' in m.value for m in app.markdown)
-        assert list(tmp_path.glob('*/conversation.json'))
+        assert (tmp_path / 'conversations.sqlite3').is_file()
