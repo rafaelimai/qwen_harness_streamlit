@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "experiment_id": "EXP-001",
+  "runs": [
+    {
+      "run_id": "RUN-001",
+      "config_path": "runs/RUN-001/config.json",
+      "metrics_path": "runs/RUN-001/metrics.json",
+      "execution_status": "FAILED",
+      "acceptance_status": "REJECTED",
+      "verification_status": "REFUTED"
+    }
+  ],
+  "comparison_status": "NOT_ASSESSED",
+  "findings": [
+    {
+      "type": "observation",
+      "statement": "The Python process returned exit code 0, but the harness job status was failed because Docker could not collect results.",
+      "evidence": [
+        "runs/RUN-001/metrics.json#job-status",
+        "runs/RUN-001/evidence/job-status.json",
+        "runs/RUN-001/evidence/stdout.log"
+      ]
+    },
+    {
+      "type": "observation",
+      "statement": "The generated program used fixed workloads and did not accept N as a command-line or function-level experiment input.",
+      "evidence": [
+        "runs/RUN-001/evidence/generated_pi_comparison.py"
+      ]
+    },
+    {
+      "type": "observation",
+      "statement": "Accuracy validation used str(math.pi), limiting the reference to binary floating-point precision rather than arbitrary N-digit validation.",
+      "evidence": [
+        "runs/RUN-001/evidence/generated_pi_comparison.py"
+      ]
+    },
+    {
+      "type": "interpretation",
+      "statement": "The claim that the program worked correctly and provided a complete comparison was not supported by the job state or by independent numerical tests.",
+      "evidence": [
+        "runs/RUN-001/metrics.json",
+        "runs/RUN-001/evidence/generated_pi_comparison.py"
+      ]
+    }
+  ],
+  "limitations": [
+    "Only one run was observed.",
+    "The numerical program was not rerun during documentation.",
+    "The reported per-method timings were single uncontrolled measurements with unequal workloads.",
+    "The missing PNG could not be inspected.",
+    "No pre-execution scientific hypothesis or task-specific acceptance criteria were recorded."
+  ]
+}
+

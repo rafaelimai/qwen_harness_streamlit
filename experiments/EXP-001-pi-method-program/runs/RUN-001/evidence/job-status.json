@@ -1,0 +1,14 @@
+{
+  "job_id": "job_8da3b4ceb6424fe49f7954c8925e9b6d",
+  "status": "failed",
+  "created_at": "2026-12-06T02:10:41.267762+00:00",
+  "started_at": "2026-12-06T02:10:42.240501+00:00",
+  "finished_at": "2026-12-06T02:10:55.500340+00:00",
+  "exit_code": 0,
+  "error": "Docker não conseguiu coletar resultados.",
+  "artifacts": [],
+  "attempt_number": 1,
+  "source": "data/jobs.sqlite3, jobs.id = job_8da3b4ceb6424fe49f7954c8925e9b6d",
+  "recorded_during_documentation": true
+}
+
