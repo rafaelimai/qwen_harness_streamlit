@@ -1,0 +1,46 @@
+schema_version: "1.0"
+experiment_id: EXP-001
+title: "Agent-generated pi method evaluator"
+research_question: "Can the harness agent implement and test a program that evaluates methods for computing an arbitrary requested number of pi digits?"
+status: preliminary
+created_at: "2026-12-06T02:03:46.169408+00:00"
+domains:
+  - agent_evaluation
+  - code_generation
+  - numerical_computing
+  - artifact_collection
+hypotheses: []
+independent_variables: []
+dependent_variables:
+  - "Whether the generated program accepts N as input"
+  - "Harness execution and validation status"
+  - "Published artifact count"
+  - "Reported numerical accuracy and elapsed time by method"
+controlled_variables: []
+acceptance_criteria:
+  - criterion_id: execution_succeeded
+    description: "The harness job completes successfully and publishes its declared results."
+    required: true
+    timing: prior
+    verification_method: "Harness job status and frozen automatic validator"
+  - criterion_id: accepts_n
+    description: "The generated program accepts N as an input and uses it to control requested precision."
+    required: true
+    timing: retrospective
+    verification_method: "Static inspection of the generated source"
+  - criterion_id: numerical_validation
+    description: "Reported accuracy is checked against a reference with sufficient precision for N."
+    required: true
+    timing: retrospective
+    verification_method: "Static inspection of the generated source and reported output"
+  - criterion_id: tests_fail_on_error
+    description: "Tests contain executable checks that fail when precision requirements are not met."
+    required: true
+    timing: retrospective
+    verification_method: "Static inspection of the generated source"
+protocol: "A user submitted one Portuguese prompt to the local harness. The agent generated a Python program, queued one sandboxed execution, inspected the resulting failed job, and produced a narrative conclusion. This documentation was produced later from persisted databases, source, and logs; the experiment was not rerun."
+missing_information:
+  - "No hypothesis was recorded before execution."
+  - "Criteria other than the harness execution criterion were defined retrospectively for analysis."
+  - "Harness commit, hardware details, model revision, backend version, seed, and configured context window were not recorded in the run evidence."
+

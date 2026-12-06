@@ -402,3 +402,7 @@ Esta harness foi desenvolvida com uso intensivo de IA para gerar código, testes
 O projeto também é um laboratório de aprendizado em AI Engineering. Meu trabalho envolve definir o escopo, discutir as decisões de arquitetura, integrar os componentes e investigar os problemas encontrados durante o uso. A compreensão e a validação do código avançam junto com o desenvolvimento.
 
 Os testes automatizados, as verificações realizadas com componentes simulados e as limitações conhecidas estão documentados para distinguir o que foi implementado do que já foi validado em condições reais.
+
+## Avaliações experimentais
+
+Resultados de benchmarks e avaliações do agente, incluindo execuções falhas e limitações de evidência, estão no catálogo de [experimentos](experiments/README.md). O primeiro registro analisa a geração e o teste de um comparador de métodos para calcular dígitos de π.

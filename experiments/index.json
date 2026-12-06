@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "experiments": [
+    {
+      "experiment_id": "EXP-001",
+      "title": "Agent-generated pi method evaluator",
+      "status": "preliminary",
+      "research_question": "Can the harness agent implement and test a program that evaluates methods for computing an arbitrary requested number of pi digits?",
+      "domains": [
+        "agent_evaluation",
+        "code_generation",
+        "numerical_computing",
+        "artifact_collection"
+      ],
+      "report_path": "EXP-001-pi-method-program/README.md",
+      "results_path": "EXP-001-pi-method-program/results.json",
+      "run_count": 1
+    }
+  ]
+}
+

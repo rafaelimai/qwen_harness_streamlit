@@ -1,0 +1,21 @@
+{
+  "task_id": "job_8da3b4ceb6424fe49f7954c8925e9b6d",
+  "result_version_id": "result_be0a4547076d4e94fa0a6a84",
+  "validation_run_id": "validation_run_c75ef33a9f9ae167cb15fa47",
+  "acceptance_status": "REJECTED",
+  "verification_status": "REFUTED",
+  "approved": false,
+  "approval_basis": "NONE",
+  "validator_results": {
+    "execution_succeeded": {
+      "job-status": {
+        "observation": "FAIL",
+        "run_status": "COMPLETED"
+      }
+    }
+  },
+  "human_decisions": {},
+  "source": "data/validation.sqlite3, validation_tasks.task_id = job_8da3b4ceb6424fe49f7954c8925e9b6d",
+  "recorded_during_documentation": true
+}
+
