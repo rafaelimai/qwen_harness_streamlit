@@ -28,26 +28,33 @@ def extract_outputs(stream, destination):
     """Nunca extrai links, devices ou caminhos escolhidos para fora do destino."""
     destination.mkdir(parents=True, exist_ok=True)
     total = count = 0
-    with tarfile.open(fileobj=stream, mode='r|*') as archive:
-        for member in archive:
-            name = PurePosixPath(member.name)
-            if name.is_absolute() or '..' in name.parts or '\\' in member.name:
-                raise ValueError('Caminho inválido no artefato.')
-            path = destination.joinpath(*name.parts)
-            if not path.resolve().is_relative_to(destination.resolve()):
-                raise ValueError('Artefato fora do destino.')
-            if not (member.isdir() or member.isfile()):
-                raise ValueError('Artefatos não aceitam links ou arquivos especiais.')
-            count += 1
-            total += max(0, member.size)
-            if count > MAX_OUTPUT_FILES or total > MAX_OUTPUT_BYTES:
-                raise ValueError('Resultados excedem 1000 entradas ou 64 MiB.')
-            if member.isdir():
-                path.mkdir(parents=True, exist_ok=True)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as src, path.open('xb') as out:
-                    shutil.copyfileobj(src, out, length=65536)
+    try:
+        with tarfile.open(fileobj=stream, mode='r|*') as archive:
+            for member in archive:
+                name = PurePosixPath(member.name)
+                if name.is_absolute() or '..' in name.parts or '\\' in member.name:
+                    raise ValueError('Caminho inválido no artefato.')
+                path = destination.joinpath(*name.parts)
+                if not path.resolve().is_relative_to(destination.resolve()):
+                    raise ValueError('Artefato fora do destino.')
+                if not (member.isdir() or member.isfile()):
+                    raise ValueError('Artefatos não aceitam links ou arquivos especiais.')
+                count += 1
+                total += max(0, member.size)
+                if count > MAX_OUTPUT_FILES or total > MAX_OUTPUT_BYTES:
+                    raise ValueError('Resultados excedem 1000 entradas ou 64 MiB.')
+                if member.isdir():
+                    path.mkdir(parents=True, exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as src, path.open('xb') as out:
+                        shutil.copyfileobj(src, out, length=65536)
+    except tarfile.ReadError as exc:
+        # `docker cp .../outputs/. -` pode produzir zero bytes quando o diretório
+        # existe, mas não contém artefatos. O status do processo é validado logo
+        # depois; outros erros de tar continuam sendo falhas de coleta.
+        if str(exc) != 'empty file':
+            raise
     return sorted(p for p in destination.rglob('*') if p.is_file())
 
 

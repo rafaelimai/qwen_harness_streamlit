@@ -119,7 +119,7 @@ def session_settings(root: Path, defaults: dict | None = None) -> dict:
 
 def save_session_settings(root: Path, settings: dict) -> dict:
     """Persiste atomicamente apenas parâmetros permitidos, sem credenciais."""
-    allowed = {'base_url', 'model', 'temperature', 'max_tokens'}
+    allowed = {'profile_id', 'base_url', 'model', 'temperature', 'max_tokens'}
     clean = {key: settings[key] for key in allowed if key in settings}
     data = session_meta(root)
     if data.get('llm_settings') == clean:

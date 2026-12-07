@@ -279,7 +279,7 @@ Use o mesmo `HARNESS_DATA_DIR` e `HARNESS_RUNNER_IMAGE` na interface e no worker
 
 ## Persistência
 
-As conversas ficam em `data/`, junto com os bancos `jobs.sqlite3`, `validation.sqlite3` e `token_meter.sqlite3`. `conversation.json` preserva mensagens, chamadas de ferramentas e seus resultados; `session.json` guarda título e os parâmetros de geração usados por aquela conversa (`base_url`, modelo/alias, temperatura e máximo de tokens). Ao reabrir uma conversa, a interface restaura o histórico e esses parâmetros automaticamente. Credenciais não são persistidas.
+As conversas ficam em `data/`, junto com os bancos `conversations.sqlite3`, `jobs.sqlite3`, `validation.sqlite3` e `token_meter.sqlite3`. O SQLite é a fonte autoritativa de mensagens e turnos; a interface apenas submete entradas e lê sua projeção. Um `conversation.json` preexistente é importado uma única vez, com digest auditável, e depois permanece somente como legado de leitura. `session.json` guarda título e parâmetros de geração. Credenciais não são persistidas.
 
 O Token Meter registra uma medição idempotente por chamada física ao modelo, incluindo chamadas auxiliares e falhas. Contagens fornecidas pelo backend são preservadas com tokens de entrada, saída, cache e total; quando o backend não informa o uso, os valores permanecem desconhecidos em vez de serem tratados como zero. A aba **Sistema** mostra o acumulado global e a aba **Conversa** mostra o consumo da sessão atual, ambos discriminados por modelo. O medidor é passivo e não aplica limites de orçamento.
 

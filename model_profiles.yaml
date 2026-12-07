@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "default_profile_id": "qwen-local-default",
+  "profiles": [
+    {
+      "id": "qwen-local-default",
+      "revision": 1,
+      "label": "Qwen local — padrão",
+      "provider": "llama_cpp",
+      "model_id": "qwen",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "artifact": {
+        "name": "Qwen3-Coder-Next",
+        "quantization": "Q4_K_M",
+        "revision": null,
+        "sha256": null
+      },
+      "runtime": {
+        "context_size": 262144,
+        "threads": 20,
+        "gpu_layers": "auto"
+      },
+      "generation": {
+        "temperature": 0.2,
+        "max_tokens": 4096
+      }
+    }
+  ]
+}
