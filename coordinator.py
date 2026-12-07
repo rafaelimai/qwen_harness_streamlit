@@ -12,6 +12,7 @@ from conversation_runtime import (commit_messages, ensure_runtime_conversation,
                                   load_turn_messages, submit_job_result)
 from conversation_store import ConversationStore
 from jobs import JobStore
+from model_profiles import ModelProfileRegistry
 from storage import session_settings
 
 
@@ -21,6 +22,10 @@ DEFAULTS = {
     'temperature': 0.2,
     'max_tokens': 4096,
 }
+PROFILE_CATALOG = Path(os.environ.get(
+    'HARNESS_MODEL_PROFILES', Path(__file__).parent / 'model_profiles.yaml'))
+MODEL_PROFILES = ModelProfileRegistry(PROFILE_CATALOG)
+DEFAULTS['profile_id'] = MODEL_PROFILES.default_profile_id
 RETRY_SAFE_TOOLS = {'list_files', 'read_file', 'search_files', 'get_job_status'}
 
 
@@ -32,12 +37,29 @@ def _settings(root: Path, snapshot: dict | None = None) -> dict:
     """O snapshot do turno prevalece sobre mudanças posteriores da sessão."""
     saved = session_settings(root, DEFAULTS)
     snapshot = snapshot or {}
+    generation = snapshot.get('generation') or {}
     return {
         'base_url': snapshot.get('base_url', saved['base_url']),
         'model': snapshot.get('model_id', snapshot.get('model', saved['model'])),
-        'temperature': float(snapshot.get('temperature', saved['temperature'])),
-        'max_tokens': int(snapshot.get('max_tokens', saved['max_tokens'])),
+        'temperature': float(generation.get(
+            'temperature', snapshot.get('temperature', saved['temperature']))),
+        'max_tokens': int(generation.get(
+            'max_tokens', snapshot.get('max_tokens', saved['max_tokens']))),
     }
+
+
+def _model_snapshot(settings: dict) -> dict:
+    profile = MODEL_PROFILES.get(
+        settings.get('profile_id') or MODEL_PROFILES.default_profile_id)
+    runtime = {
+        'context_size': int(os.environ.get(
+            'CONTEXT', profile['runtime'].get('context_size', 0))),
+        'threads': int(os.environ.get(
+            'THREADS', profile['runtime'].get('threads', 0))),
+        'gpu_layers': os.environ.get(
+            'GPU_LAYERS', profile['runtime'].get('gpu_layers')),
+    }
+    return MODEL_PROFILES.snapshot_for_settings(settings, runtime=runtime)
 
 
 def process_turn(conversations, root: Path, turn: dict, graph_factory=build_agent,
@@ -106,14 +128,14 @@ def process_continuation(store: JobStore, request: dict, graph_factory=build_age
         f'result_version_id={request["result_version_id"]}. '
         'Consulte get_job_status, analise logs, validação e artefatos, e informe o resultado. '
         'Não repita a execução nem crie outra tarefa sem necessidade explícita.'))
+    snapshot = _model_snapshot(settings)
+    snapshot.update({
+        'job_id': job['job_id'], 'continuation_attempt': attempt_number,
+    })
     submitted = submit_job_result(
         conversations, root.name,
         f"{request['id']}:attempt:{attempt_number}", message,
-        config_snapshot={
-            'base_url': settings['base_url'], 'model_id': settings['model'],
-            'temperature': settings['temperature'], 'max_tokens': settings['max_tokens'],
-            'job_id': job['job_id'], 'continuation_attempt': attempt_number,
-        })
+        config_snapshot=snapshot)
     turn = conversations.claim_turn(turn_id=submitted['turn_id'])
     if turn is None:
         return False

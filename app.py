@@ -21,6 +21,7 @@ from conversation_runtime import (ensure_runtime_conversation, load_messages,
 from conversation_store import ConversationStore
 from ingestao import build_ingestion
 from jobs import JobStore, TERMINAL, data_dir
+from model_profiles import ModelProfileRegistry
 from security import SecurityStore, assess_file, format_alerts, safe_to_display
 from storage import (artifacts, create_session, safe_name,
                      decision_log, question_cycles, record_decision,
@@ -31,6 +32,9 @@ from token_meter import TokenMeter
 st.set_page_config(page_title='Qwen · Homelab', page_icon='🧪', layout='wide')
 BASE = data_dir()
 BASE.mkdir(parents=True, exist_ok=True)
+PROFILE_CATALOG = Path(os.environ.get(
+    'HARNESS_MODEL_PROFILES', Path(__file__).parent / 'model_profiles.yaml'))
+MODEL_PROFILES = ModelProfileRegistry(PROFILE_CATALOG)
 UPLOAD_TYPES = ['pdf','csv','json','txt','md','py','sql','yaml','yml','toml']
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_FILES = 10
@@ -118,11 +122,13 @@ if 'root' not in st.session_state:
 root = Path(st.session_state.root)
 (root / 'work').mkdir(exist_ok=True)
 meta = session_meta(root)
+default_profile = MODEL_PROFILES.get(MODEL_PROFILES.default_profile_id)
 llm_defaults = {
-    'base_url': os.environ.get('LLAMA_BASE_URL', 'http://127.0.0.1:8080/v1'),
-    'model': os.environ.get('LLAMA_MODEL', 'qwen'),
-    'max_tokens': 4096,
-    'temperature': 0.2,
+    'profile_id': MODEL_PROFILES.default_profile_id,
+    'base_url': os.environ.get('LLAMA_BASE_URL', default_profile['base_url']),
+    'model': os.environ.get('LLAMA_MODEL', default_profile['model_id']),
+    'max_tokens': default_profile['generation']['max_tokens'],
+    'temperature': default_profile['generation']['temperature'],
 }
 saved_llm = session_settings(root, llm_defaults)
 conversation_db = ensure_runtime_conversation(root, saved_llm['model'])
@@ -212,23 +218,43 @@ with st.sidebar:
             except ValueError as exc:
                 st.error(str(exc))
     with st.expander('Conexão e geração'):
-        base_url = st.text_input('API do llama.cpp', saved_llm['base_url'],
-                                 key='base_url_' + root.name)
-        model = st.text_input('Modelo / alias', saved_llm['model'],
-                              key='model_' + root.name)
+        profile_ids = MODEL_PROFILES.ids()
+        saved_profile_id = saved_llm.get('profile_id', MODEL_PROFILES.default_profile_id)
+        if saved_profile_id not in profile_ids:
+            saved_profile_id = MODEL_PROFILES.default_profile_id
+        profile_id = st.selectbox(
+            'Perfil de inferência', profile_ids, index=profile_ids.index(saved_profile_id),
+            format_func=MODEL_PROFILES.label, key='profile_' + root.name)
+        selected_profile = MODEL_PROFILES.get(profile_id)
+        profile_changed = profile_id != saved_llm.get('profile_id')
+        initial_base_url = (selected_profile['base_url'] if profile_changed
+                            else saved_llm['base_url'])
+        initial_model = (selected_profile['model_id'] if profile_changed
+                         else saved_llm['model'])
+        initial_max_tokens = (selected_profile['generation']['max_tokens'] if profile_changed
+                              else saved_llm['max_tokens'])
+        initial_temperature = (selected_profile['generation']['temperature'] if profile_changed
+                               else saved_llm['temperature'])
+        base_url = st.text_input('API do llama.cpp', initial_base_url,
+                                 key=f'base_url_{root.name}_{profile_id}')
+        model = st.text_input('Modelo / alias', initial_model,
+                              key=f'model_{root.name}_{profile_id}')
         max_tokens = st.number_input('Máximo de tokens por resposta', min_value=128,
-                                     max_value=16384, value=int(saved_llm['max_tokens']), step=128,
-                                     key='max_tokens_' + root.name)
-        temperature = st.slider('Temperatura', 0.0, 1.0, float(saved_llm['temperature']), 0.1,
-                                key='temperature_' + root.name)
+                                     max_value=16384, value=int(initial_max_tokens), step=128,
+                                     key=f'max_tokens_{root.name}_{profile_id}')
+        temperature = st.slider('Temperatura', 0.0, 1.0, float(initial_temperature), 0.1,
+                                key=f'temperature_{root.name}_{profile_id}')
         saved_now = save_session_settings(root, {
-            'base_url': base_url.strip(), 'model': model.strip(),
+            'profile_id': profile_id, 'base_url': base_url.strip(), 'model': model.strip(),
             'max_tokens': int(max_tokens), 'temperature': float(temperature),
         })
         conversation = conversation_db.ensure_conversation(root.name, saved_now['model'])
         if conversation['selected_model_id'] != saved_now['model']:
             conversation_db.select_model(root.name, saved_now['model'], conversation['revision'])
         st.caption('Estes parâmetros são salvos automaticamente nesta conversa.')
+        st.caption(
+            f'Perfil `{profile_id}` revisão {selected_profile["revision"]}; o turno recebe '
+            'um snapshot imutável quando a mensagem é enviada.')
         if st.button('Testar conexão'):
             try:
                 response = requests.get(base_url.rstrip('/') + '/models', timeout=10)
@@ -756,12 +782,19 @@ with chat_tab:
                 **prompt_metadata,
                 **({'display_content': prompt_display} if prompt_display != prompt_content else {}),
             })
+        runtime_effective = {
+            'context_size': int(os.environ.get(
+                'CONTEXT', selected_profile['runtime'].get('context_size', 0))),
+            'threads': int(os.environ.get(
+                'THREADS', selected_profile['runtime'].get('threads', 0))),
+            'gpu_layers': os.environ.get(
+                'GPU_LAYERS', selected_profile['runtime'].get('gpu_layers')),
+        }
+        config_snapshot = MODEL_PROFILES.snapshot_for_settings(
+            saved_now, runtime=runtime_effective)
         submit_human_message(
             conversation_db, root.name, human_message,
-            config_snapshot={
-                'base_url': base_url.strip(), 'model_id': model.strip(),
-                'temperature': float(temperature), 'max_tokens': int(max_tokens),
-            })
+            config_snapshot=config_snapshot)
         st.session_state.messages = load_messages(conversation_db, root.name)
         with st.chat_message('user'):
             st.markdown(prompt_display)

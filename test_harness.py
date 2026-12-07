@@ -9,6 +9,8 @@ from ingestao import build_ingestion
 from agente import build_agent, complete_pending_calls, make_tools
 from coordinator import process_next_user_turn
 from jobs import JobStore
+from inference import (InferenceConfigurationError, InferenceRequest,
+                       OpenAICompatibleInferenceGateway)
 
 
 def test_containment(tmp_path):
@@ -95,14 +97,50 @@ def test_graph_tool_cycle(tmp_path):
                 return AIMessage(content='Relatório salvo.')
             return AIMessage(content='', tool_calls=[{'name': 'save_markdown', 'args': {
                 'filename': 'analise.md', 'content': '# Resultado\nTeste GNSS'}, 'id': 'call_1', 'type': 'tool_call'}])
-    with patch('agente.ChatOpenAI', FakeModel):
-        graph = build_agent(root, 'http://localhost:8080/v1', 'qwen', 0, 512)
-        result = graph.invoke({'messages': [HumanMessage(content='Gere um relatório')]})
+    gateway = OpenAICompatibleInferenceGateway(model_factory=FakeModel)
+    graph = build_agent(root, 'http://localhost:8080/v1', 'qwen', 0, 512,
+                        inference_gateway=gateway)
+    result = graph.invoke({'messages': [HumanMessage(content='Gere um relatório')]})
     assert result['messages'][-1].content == 'Relatório salvo.'
     assert len(artifacts(root)) == 1
     tools = {t.name: t for t in make_tools(root)}
     assert tools['search_files'].invoke({'query': 'GNSS'})['matches']
     assert 'Resultado' in tools['read_file'].invoke({'path': str(artifacts(root)[0].relative_to(root))})['text']
+
+
+def test_inference_gateway_preserves_effective_configuration():
+    """O adapter repassa somente a configuração efetiva e callbacks recebidos."""
+    captured = {}
+
+    def factory(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    callback = object()
+    request = InferenceRequest('http://localhost:8080/v1', 'qwen', 0.3, 2048)
+    result = OpenAICompatibleInferenceGateway(factory).create_chat_model(
+        request, callbacks=[callback])
+    assert result is not None
+    assert captured['base_url'] == request.base_url
+    assert captured['model'] == request.model_id
+    assert captured['temperature'] == request.temperature
+    assert captured['max_tokens'] == request.max_tokens
+    assert captured['callbacks'] == [callback]
+    assert captured['max_retries'] == 0
+    assert captured['stream_usage'] is True
+
+
+def test_inference_gateway_normalizes_configuration_failure():
+    """Falhas de construção não vazam exceções específicas do provedor."""
+    def broken_factory(**kwargs):
+        raise OSError('detalhe interno')
+
+    gateway = OpenAICompatibleInferenceGateway(broken_factory)
+    request = InferenceRequest('http://localhost:8080/v1', 'qwen', 0.2, 512)
+    with pytest.raises(InferenceConfigurationError) as error:
+        gateway.create_chat_model(request)
+    assert 'qwen' in str(error.value)
+    assert isinstance(error.value.__cause__, OSError)
 
 
 def test_interrupted_history():

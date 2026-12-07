@@ -18,6 +18,8 @@ from jobs import JobStore
 from security import (RISK_ORDER, SecurityStore, assess_content, assess_file, assess_python,
                       decision_for, format_alerts, merge_semantic_review, safe_to_display)
 from token_meter import TokenMeter, TokenMeterCallback
+from inference import (InferenceGatewayProtocol, InferenceRequest,
+                       OpenAICompatibleInferenceGateway)
 
 SYSTEM = '''Você é um assistente de pesquisa e programação no homelab. Responda em português.
 Você converte documentos, consulta arquivos, grava texto/código e enfileira Python.
@@ -453,16 +455,20 @@ def make_tools(root: Path, reviewer=None, runtime_context: dict | None = None):
 
 def build_agent(root: Path, base_url: str, model: str, temperature: float, max_tokens: int,
                 *, turn_id: str | None = None, task_id: str | None = None,
-                purpose: str = 'agent_response'):
+                purpose: str = 'agent_response',
+                inference_gateway: InferenceGatewayProtocol | None = None):
     """Monta e compila o grafo do agente para uma conversa e um modelo local."""
     runtime_context = {}
     usage_callback = TokenMeterCallback(TokenMeter(root.parent), session_id=root.name,
                                         model_id=model, turn_id=turn_id, task_id=task_id,
                                         purpose=purpose)
-    raw_llm = ChatOpenAI(base_url=base_url, api_key='local', model=model,
-                         temperature=temperature, max_tokens=max_tokens,
-                         timeout=1800, max_retries=0, callbacks=[usage_callback],
-                         stream_usage=True)
+    # Manter a factory injetável neste módulo preserva os testes e integrações que
+    # substituem o cliente, enquanto toda construção fica delegada ao gateway.
+    gateway = inference_gateway or OpenAICompatibleInferenceGateway(model_factory=ChatOpenAI)
+    raw_llm = gateway.create_chat_model(
+        InferenceRequest(base_url=base_url, model_id=model,
+                         temperature=temperature, max_tokens=max_tokens),
+        callbacks=[usage_callback])
     tools = make_tools(root, reviewer=raw_llm, runtime_context=runtime_context)
     llm = raw_llm.bind_tools(tools)
 
