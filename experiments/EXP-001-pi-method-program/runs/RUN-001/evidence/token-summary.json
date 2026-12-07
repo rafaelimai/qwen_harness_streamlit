@@ -1,0 +1,19 @@
+{
+  "session_id": "c456b1280a3b46c6a5acb7985ad0bdd6",
+  "llm_calls": 9,
+  "input_tokens": 27414,
+  "output_tokens": 3702,
+  "total_reported_tokens": 31116,
+  "cached_input_tokens": 15737,
+  "calls_without_token_count": 0,
+  "sum_elapsed_ms": 244798.11985500238,
+  "maximum_context_tokens_observed": 7813,
+  "source": "data/token_meter.sqlite3, llm_usage_events.session_id = c456b1280a3b46c6a5acb7985ad0bdd6",
+  "definitions": {
+    "cached_input_tokens": "Provider-reported subset of input tokens; not added to total_reported_tokens.",
+    "sum_elapsed_ms": "Sum of elapsed_ms over all model calls in the experiment session.",
+    "maximum_context_tokens_observed": "Maximum provider-reported context_tokens_observed over the session; not the configured context-window capacity."
+  },
+  "recorded_during_documentation": true
+}
+

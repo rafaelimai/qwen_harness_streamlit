@@ -1,0 +1,47 @@
+🚀 Iniciando testes de cálculo de π...
+============================================================
+COMPARAÇÃO DE MÉTODOS PARA CÁLCULO DE π
+============================================================
+
+Testando Leibniz...
+  ✅ Resultado: 3.1415826535
+     Dígitos corretos: 4
+     Tempo: 0.1344s
+
+Testando Nilakantha...
+  ✅ Resultado: 3.1415926535
+     Dígitos corretos: 14
+     Tempo: 0.1675s
+
+Testando Machin...
+  ✅ Resultado: 3.1415926535
+     Dígitos corretos: 15
+     Tempo: 2.3425s
+
+Testando Gauss-Legendre...
+  ✅ Resultado: 3.1415926535
+     Dígitos corretos: 15
+     Tempo: 0.0002s
+
+Testando Ramanujan...
+  ✅ Resultado: 3.1415926535
+     Dígitos corretos: 15
+     Tempo: 7.8845s
+
+📊 Gráfico salvo em: /work/outputs/pi_comparison.png
+
+============================================================
+RESUMO FINAL
+============================================================
+
+🏆 Melhor método por precisão:
+1. Machin: 15 dígitos corretos
+2. Gauss-Legendre: 15 dígitos corretos
+3. Ramanujan: 15 dígitos corretos
+
+⚡ Melhor método por velocidade:
+1. Gauss-Legendre: 0.0002s
+2. Leibniz: 0.1344s
+3. Nilakantha: 0.1675s
+
+✅ Testes concluídos com sucesso!

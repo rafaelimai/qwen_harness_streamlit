@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "experiment_id": "EXP-001",
+  "run_id": "RUN-001",
+  "executed_at": "2026-12-06T02:10:42.240501+00:00",
+  "harness_commit": null,
+  "session_id": "c456b1280a3b46c6a5acb7985ad0bdd6",
+  "job_id": "job_8da3b4ceb6424fe49f7954c8925e9b6d",
+  "result_version_id": "result_be0a4547076d4e94fa0a6a84",
+  "hardware": {
+    "cpu": null,
+    "ram_bytes": null,
+    "gpu": null,
+    "vram_bytes": null
+  },
+  "model": {
+    "name": "qwen",
+    "revision": null,
+    "quantization": null
+  },
+  "backend": {
+    "name": "OpenAI-compatible local API",
+    "version": null
+  },
+  "inference": {
+    "context_window_tokens": null,
+    "max_output_tokens": 4096,
+    "temperature": 0.2,
+    "seed": null,
+    "threads": null,
+    "gpu_layers": null
+  },
+  "available_tools": null,
+  "observed_tools": [
+    "list_files",
+    "write_file",
+    "run_python",
+    "get_job_status"
+  ],
+  "prompt_path": "prompt.md",
+  "execution": {
+    "script": "work/pi_comparison.py",
+    "args": [],
+    "timeout_seconds": 120,
+    "script_sha256": "8fa7ba17bd8461b606b94c27e63db23b311f85f619df1305138e83eeb1f03e59",
+    "snapshot_sha256": "4f05d96389fdcab35d5d38304020417815b3c6c80a0f71ff33df402c01c7e58d"
+  },
+  "missing_information": [
+    "Harness commit was not recorded with the run.",
+    "Hardware and backend version were not recorded.",
+    "The complete tool set available to the agent was not recorded; only tools observed in the conversation are listed.",
+    "Model revision and quantization were not recorded in the persisted conversation configuration.",
+    "Configured context window, seed, threads, and GPU offload settings were not recorded with the turn."
+  ]
+}
+

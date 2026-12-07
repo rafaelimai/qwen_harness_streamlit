@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0",
+  "experiment_id": "EXP-001",
+  "run_id": "RUN-001",
+  "execution_status": "FAILED",
+  "validation_status": "REFUTED",
+  "acceptance_status": "REJECTED",
+  "approved": false,
+  "hypothesis_outcome": "NOT_ASSESSED",
+  "validation_provenance": "AUTOMATIC",
+  "metrics": {
+    "input_tokens": 27414,
+    "output_tokens": 3702,
+    "total_reported_tokens": 31116,
+    "cached_input_tokens": 15737,
+    "llm_calls": 9,
+    "calls_without_token_count": 0,
+    "inference_time_seconds": 244.79811985500238,
+    "wall_clock_time_seconds": 13.259839,
+    "peak_context_occupancy_tokens": 7813,
+    "published_artifact_count": 0,
+    "process_exit_code": 0,
+    "reported_method_observations": [
+      {"method": "Leibniz", "reported_correct_digits": 4, "reported_time_seconds": 0.1344},
+      {"method": "Nilakantha", "reported_correct_digits": 14, "reported_time_seconds": 0.1675},
+      {"method": "Machin", "reported_correct_digits": 15, "reported_time_seconds": 2.3425},
+      {"method": "Gauss-Legendre", "reported_correct_digits": 15, "reported_time_seconds": 0.0002},
+      {"method": "Ramanujan", "reported_correct_digits": 15, "reported_time_seconds": 7.8845}
+    ]
+  },
+  "criterion_results": [
+    {
+      "criterion_id": "execution_succeeded",
+      "observed_outcome": "FAIL",
+      "verification_status": "REFUTED",
+      "acceptance_status": "REJECTED",
+      "verification_method": "Harness job-status validator",
+      "provenance": "AUTOMATIC",
+      "evidence": ["job-status", "validation-projection"]
+    },
+    {
+      "criterion_id": "accepts_n",
+      "observed_outcome": "FAIL",
+      "verification_status": "REFUTED",
+      "acceptance_status": "NOT_ASSESSED",
+      "verification_method": "Static source inspection performed during documentation",
+      "provenance": "AUTOMATIC",
+      "evidence": ["generated-source"]
+    },
+    {
+      "criterion_id": "numerical_validation",
+      "observed_outcome": "FAIL",
+      "verification_status": "REFUTED",
+      "acceptance_status": "NOT_ASSESSED",
+      "verification_method": "Static source inspection performed during documentation",
+      "provenance": "AUTOMATIC",
+      "evidence": ["generated-source"]
+    },
+    {
+      "criterion_id": "tests_fail_on_error",
+      "observed_outcome": "FAIL",
+      "verification_status": "REFUTED",
+      "acceptance_status": "NOT_ASSESSED",
+      "verification_method": "Static source inspection performed during documentation",
+      "provenance": "AUTOMATIC",
+      "evidence": ["generated-source"]
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "job-status",
+      "source_type": "harness_database_extract",
+      "path": "evidence/job-status.json",
+      "locator": "jobs.id = job_8da3b4ceb6424fe49f7954c8925e9b6d",
+      "definition": "Authoritative job lifecycle status, exit code, error, and artifact manifest."
+    },
+    {
+      "evidence_id": "validation-projection",
+      "source_type": "harness_database_extract",
+      "path": "evidence/validation-projection.json",
+      "locator": "validation_tasks.task_id = job_8da3b4ceb6424fe49f7954c8925e9b6d",
+      "definition": "Frozen validation result and projected acceptance and verification statuses."
+    },
+    {
+      "evidence_id": "token-meter",
+      "source_type": "harness_database_extract",
+      "path": "evidence/token-summary.json",
+      "locator": "llm_usage_events.session_id = c456b1280a3b46c6a5acb7985ad0bdd6",
+      "definition": "Provider-reported token counts aggregated over all nine calls in the experiment session. Cached input is a subset and is not added to total tokens. Inference time is the sum of elapsed_ms. Peak context occupancy is the maximum context_tokens_observed."
+    },
+    {
+      "evidence_id": "stdout",
+      "source_type": "job_log",
+      "path": "evidence/stdout.log",
+      "locator": "complete file",
+      "definition": "Untrusted process output containing self-reported method timings and accuracy."
+    },
+    {
+      "evidence_id": "generated-source",
+      "source_type": "generated_code",
+      "path": "evidence/generated_pi_comparison.py",
+      "locator": "complete file; especially lines 12-13, 72-102, and 180-215",
+      "definition": "Generated implementation inspected statically; not rerun during documentation."
+    }
+  ],
+  "missing_information": [
+    "The cause of Docker result-collection failure was not independently diagnosed.",
+    "The PNG announced in stdout was not present in the published artifact manifest.",
+    "Reported method accuracy and timings were not independently reproduced.",
+    "No hardware, harness commit, backend version, model revision, or seed was recorded.",
+    "No pre-execution scientific hypothesis was recorded."
+  ]
+}
+
