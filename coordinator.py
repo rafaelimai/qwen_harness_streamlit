@@ -13,6 +13,7 @@ from conversation_runtime import (commit_messages, ensure_runtime_conversation,
 from conversation_store import ConversationStore
 from jobs import JobStore
 from model_profiles import ModelProfileRegistry
+from model_discovery import discover_models
 from storage import session_settings
 
 
@@ -31,6 +32,10 @@ RETRY_SAFE_TOOLS = {'list_files', 'read_file', 'search_files', 'get_job_status'}
 
 class NonRetryableTurnError(RuntimeError):
     """A tentativa observou efeito de ferramenta que não pode ser repetido."""
+
+
+class ModelUnavailableError(RuntimeError):
+    """O endpoint não está servindo o modelo solicitado pelo turno."""
 
 
 def _settings(root: Path, snapshot: dict | None = None) -> dict:
@@ -63,9 +68,18 @@ def _model_snapshot(settings: dict) -> dict:
 
 
 def process_turn(conversations, root: Path, turn: dict, graph_factory=build_agent,
-                 *, renew_interval: float = 30):
+                 *, renew_interval: float = 30, model_probe=None):
     """Gera mensagens candidatas e as publica em um único commit cercado."""
     settings = _settings(root, turn.get('config_snapshot'))
+    if model_probe is not None:
+        discovery = model_probe(settings['base_url'], timeout_seconds=3)
+        if discovery.status != 'available':
+            raise ModelUnavailableError(
+                f'Endpoint de inferência indisponível ou inválido: {discovery.error or discovery.status}.')
+        if not discovery.contains(settings['model']):
+            raise ModelUnavailableError(
+                f'Modelo solicitado não está servido: {settings["model"]}. '
+                f'Disponíveis: {", ".join(discovery.model_ids) or "nenhum"}.')
     messages = load_turn_messages(conversations, turn['turn_id'])
     graph = graph_factory(root, settings['base_url'], settings['model'],
                           settings['temperature'], settings['max_tokens'],
@@ -111,7 +125,8 @@ def process_turn(conversations, root: Path, turn: dict, graph_factory=build_agen
     return candidates
 
 
-def process_continuation(store: JobStore, request: dict, graph_factory=build_agent):
+def process_continuation(store: JobStore, request: dict, graph_factory=build_agent,
+                         *, model_probe=None):
     """Converte resultado de job em turno estrutural prioritário e cercado."""
     root = store.base / request['session_id']
     job = store.get(root, request['job_id'])
@@ -140,7 +155,7 @@ def process_continuation(store: JobStore, request: dict, graph_factory=build_age
     if turn is None:
         return False
     try:
-        process_turn(conversations, root, turn, graph_factory)
+        process_turn(conversations, root, turn, graph_factory, model_probe=model_probe)
     except Exception as exc:
         conversations.fail_turn(
             turn['turn_id'], turn['fencing_token'], str(exc),
@@ -149,7 +164,7 @@ def process_continuation(store: JobStore, request: dict, graph_factory=build_age
     return True
 
 
-def process_next_user_turn(store: JobStore, graph_factory=build_agent):
+def process_next_user_turn(store: JobStore, graph_factory=build_agent, *, model_probe=None):
     """Processa mensagem comum somente quando não há resultado prioritário."""
     conversations = ConversationStore(store.base)
     turn = conversations.claim_turn(turn_kind='human')
@@ -157,7 +172,7 @@ def process_next_user_turn(store: JobStore, graph_factory=build_agent):
         return False
     root = store.base / turn['session_id']
     try:
-        process_turn(conversations, root, turn, graph_factory)
+        process_turn(conversations, root, turn, graph_factory, model_probe=model_probe)
     except Exception as exc:
         conversations.fail_turn(
             turn['turn_id'], turn['fencing_token'], str(exc),
@@ -179,7 +194,7 @@ def main():
         if request:
             print(f"Retomando {request['job_id']} em {request['session_id']}", flush=True)
             try:
-                worked = process_continuation(store, request)
+                worked = process_continuation(store, request, model_probe=discover_models)
             except Exception as exc:
                 store.finish_continuation(
                     request['id'], request['active_token'], error=str(exc)[:2000],
@@ -192,7 +207,7 @@ def main():
                     store.release_continuation(request['id'], request['active_token'])
         else:
             try:
-                worked = process_next_user_turn(store)
+                worked = process_next_user_turn(store, model_probe=discover_models)
             except Exception as exc:
                 print(f'Turno de conversa falhou: {exc}', flush=True)
         if args.once:

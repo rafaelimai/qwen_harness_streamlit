@@ -22,6 +22,7 @@ from conversation_store import ConversationStore
 from ingestao import build_ingestion
 from jobs import JobStore, TERMINAL, data_dir
 from model_profiles import ModelProfileRegistry
+from model_discovery import discover_models
 from security import SecurityStore, assess_file, format_alerts, safe_to_display
 from storage import (artifacts, create_session, safe_name,
                      decision_log, question_cycles, record_decision,
@@ -255,14 +256,21 @@ with st.sidebar:
         st.caption(
             f'Perfil `{profile_id}` revisão {selected_profile["revision"]}; o turno recebe '
             'um snapshot imutável quando a mensagem é enviada.')
+        discovery = discover_models(base_url, timeout_seconds=3)
+        if discovery.status == 'available' and discovery.contains(model):
+            st.success(f'Modelo servido: `{model}`')
+        elif discovery.status == 'available':
+            st.warning('Endpoint disponível, mas o modelo selecionado não está servido: '
+                       + ', '.join(discovery.model_ids))
+        elif discovery.status == 'invalid':
+            st.warning('Endpoint respondeu em formato inválido para /models.')
+        else:
+            st.info('Endpoint indisponível no momento; a validação será repetida antes do turno.')
         if st.button('Testar conexão'):
-            try:
-                response = requests.get(base_url.rstrip('/') + '/models', timeout=10)
-                response.raise_for_status()
-                available = [m['id'] for m in response.json().get('data', [])]
-                st.success('API conectada: ' + ', '.join(available))
-            except Exception as exc:
-                st.error(f'Não foi possível conectar: {exc}')
+            if discovery.status == 'available':
+                st.success('API conectada: ' + ', '.join(discovery.model_ids))
+            else:
+                st.error(f'Não foi possível conectar: {discovery.error or discovery.status}')
         st.caption('Contexto e threads são configurados no llama-server.')
 
 st.title(meta['title'] if meta['title'] != 'Nova conversa' else 'Seu laboratório, em conversa')

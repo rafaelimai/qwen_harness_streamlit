@@ -73,6 +73,26 @@ class ModelProfileRegistry:
             raise ValueError('provider, model_id e base_url são obrigatórios.')
         if not isinstance(profile['runtime'], dict) or not isinstance(profile['generation'], dict):
             raise ValueError('runtime e generation devem ser objetos.')
+        runtime_context = profile['runtime'].get('context_window',
+                                                 profile['runtime'].get('context_size'))
+        if not isinstance(runtime_context, int) or isinstance(runtime_context, bool) or runtime_context <= 0:
+            raise ValueError('runtime.context_window deve ser um inteiro positivo.')
+        profile['runtime']['context_window'] = runtime_context
+        profile['runtime'].setdefault('context_size', runtime_context)
+        alias = profile.get('alias', profile['model_id'])
+        if not isinstance(alias, str) or not alias.strip():
+            raise ValueError('alias deve ser uma string não vazia.')
+        profile['alias'] = alias
+        capabilities = profile.get('capabilities', {})
+        if not isinstance(capabilities, dict):
+            raise ValueError('capabilities deve ser um objeto.')
+        for key in ('tools', 'vision', 'reasoning'):
+            if key in capabilities and not isinstance(capabilities[key], bool):
+                raise ValueError(f'capabilities.{key} deve ser booleano.')
+        profile['capabilities'] = {
+            key: bool(capabilities.get(key, False))
+            for key in ('tools', 'vision', 'reasoning')
+        }
         temperature = profile['generation'].get('temperature')
         max_tokens = profile['generation'].get('max_tokens')
         if not isinstance(temperature, (int, float)) or isinstance(temperature, bool):
@@ -110,6 +130,8 @@ class ModelProfileRegistry:
             'profile_id': profile['id'],
             'profile_revision': profile['revision'],
             'provider': profile['provider'],
+            'alias': profile['alias'],
+            'capabilities': deepcopy(profile['capabilities']),
             'profile_digest': _digest(profile),
             'artifact': deepcopy(profile.get('artifact', {})),
             'runtime': runtime,
@@ -120,6 +142,7 @@ class ModelProfileRegistry:
             'temperature': generation['temperature'],
             'max_tokens': generation['max_tokens'],
         }
+        snapshot['context_window'] = runtime.get('context_window', runtime.get('context_size'))
         snapshot['snapshot_digest'] = _digest(snapshot)
         return snapshot
 

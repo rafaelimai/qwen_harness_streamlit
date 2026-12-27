@@ -27,6 +27,7 @@ def _profile(identifier, revision=1, model='qwen', temperature=0.2):
         'base_url': 'http://127.0.0.1:8080/v1',
         'artifact': {'name': model, 'sha256': None},
         'runtime': {'context_size': 32768, 'threads': 8, 'gpu_layers': 0},
+        'capabilities': {'tools': True, 'vision': False, 'reasoning': False},
         'generation': {'temperature': temperature, 'max_tokens': 1024},
     }
 
@@ -45,6 +46,17 @@ def test_registry_freezes_distinct_versioned_snapshots(tmp_path):
     assert beta['model_id'] == 'qwen-b'
     assert alpha['snapshot_digest'] != beta['snapshot_digest']
     assert alpha['profile_digest'] != beta['profile_digest']
+    assert alpha['context_window'] == 32768
+    assert alpha['capabilities']['tools'] is True
+
+
+def test_registry_migrates_legacy_context_size_and_defaults_capabilities(tmp_path):
+    profile = _profile('alpha')
+    profile.pop('capabilities')
+    registry = ModelProfileRegistry(_catalog(tmp_path / 'profiles.yaml', [profile]))
+    snapshot = registry.snapshot('alpha')
+    assert snapshot['context_window'] == 32768
+    assert snapshot['capabilities'] == {'tools': False, 'vision': False, 'reasoning': False}
 
 
 def test_profile_edit_does_not_change_frozen_turn(tmp_path):
