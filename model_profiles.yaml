@@ -8,7 +8,13 @@
       "label": "Qwen local — padrão",
       "provider": "llama_cpp",
       "model_id": "qwen",
+      "alias": "qwen",
       "base_url": "http://127.0.0.1:8080/v1",
+      "capabilities": {
+        "tools": true,
+        "vision": false,
+        "reasoning": true
+      },
       "artifact": {
         "name": "Qwen3-Coder-Next",
         "quantization": "Q4_K_M",
@@ -16,6 +22,7 @@
         "sha256": null
       },
       "runtime": {
+        "context_window": 262144,
         "context_size": 262144,
         "threads": 20,
         "gpu_layers": "auto"
