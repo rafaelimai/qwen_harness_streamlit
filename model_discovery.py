@@ -4,6 +4,7 @@ from typing import Any
 from urllib.parse import urljoin
 
 import requests
+import os
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class ModelDiscovery:
 
 
 def discover_models(base_url: str, *, timeout_seconds: float = 3.0,
-                    session: Any = requests) -> ModelDiscovery:
+                    session: Any = requests, headers: dict[str, str] | None = None) -> ModelDiscovery:
     """Consulta ``GET {base_url}/models`` sem iniciar ou alterar o provider.
 
     ``status`` pode ser ``available`` (resposta válida), ``unavailable``
@@ -33,7 +34,12 @@ def discover_models(base_url: str, *, timeout_seconds: float = 3.0,
         raise ValueError('timeout_seconds deve ser positivo.')
     endpoint = urljoin(base_url.rstrip('/') + '/', 'models')
     try:
-        response = session.get(endpoint, timeout=timeout_seconds)
+        request_headers = dict(headers or {})
+        token = os.environ.get('COCKPIT_API_TOKEN')
+        if token and base_url.rstrip('/').endswith(':8765/v1'):
+            request_headers.setdefault('Authorization', f'Bearer {token}')
+        response = session.get(endpoint, timeout=timeout_seconds,
+                               **({'headers': request_headers} if request_headers else {}))
         http_status = getattr(response, 'status_code', None)
         response.raise_for_status()
         payload = response.json()
