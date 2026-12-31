@@ -29,7 +29,7 @@ from storage import (artifacts, create_session, safe_name,
                      save_session_settings, session_meta, session_settings,
                      rename_session)
 from token_meter import TokenMeter
-from harness_config import cockpit_enabled, inference_base_url
+from harness_config import cockpit_enabled, inference_base_url, migrate_legacy_settings
 
 st.set_page_config(page_title='Qwen · Homelab', page_icon='🧪', layout='wide')
 BASE = data_dir()
@@ -133,6 +133,9 @@ llm_defaults = {
     'temperature': default_profile['generation']['temperature'],
 }
 saved_llm = session_settings(root, llm_defaults)
+saved_llm = migrate_legacy_settings(saved_llm, default_model=default_profile['model_id'])
+if cockpit_enabled() and saved_llm != session_settings(root, llm_defaults):
+    save_session_settings(root, saved_llm)
 conversation_db = ensure_runtime_conversation(root, saved_llm['model'])
 st.session_state.messages = load_messages(conversation_db, root.name)
 store = JobStore(BASE)

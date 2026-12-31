@@ -15,7 +15,7 @@ from jobs import JobStore
 from model_profiles import ModelProfileRegistry
 from model_discovery import discover_models
 from storage import session_settings
-from harness_config import inference_base_url
+from harness_config import inference_base_url, migrate_legacy_settings
 
 
 DEFAULTS = {
@@ -42,9 +42,11 @@ class ModelUnavailableError(RuntimeError):
 def _settings(root: Path, snapshot: dict | None = None) -> dict:
     """O snapshot do turno prevalece sobre mudanças posteriores da sessão."""
     saved = session_settings(root, DEFAULTS)
+    saved = migrate_legacy_settings(saved, default_model=MODEL_PROFILES.get(
+        MODEL_PROFILES.default_profile_id)['model_id'])
     snapshot = snapshot or {}
     generation = snapshot.get('generation') or {}
-    return {
+    settings = {
         'base_url': inference_base_url(snapshot.get('base_url', saved['base_url'])),
         'model': snapshot.get('model_id', snapshot.get('model', saved['model'])),
         'temperature': float(generation.get(
@@ -52,6 +54,9 @@ def _settings(root: Path, snapshot: dict | None = None) -> dict:
         'max_tokens': int(generation.get(
             'max_tokens', snapshot.get('max_tokens', saved['max_tokens']))),
     }
+    if settings['model'] == 'qwen':
+        settings['model'] = MODEL_PROFILES.get(MODEL_PROFILES.default_profile_id)['model_id']
+    return settings
 
 
 def _model_snapshot(settings: dict) -> dict:
