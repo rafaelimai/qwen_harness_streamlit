@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol, Sequence
 
 from langchain_openai import ChatOpenAI
+from cockpit_client import CockpitClient
 
 
 @dataclass(frozen=True)
@@ -64,3 +65,34 @@ class OpenAICompatibleInferenceGateway:
         except Exception as exc:
             raise InferenceConfigurationError(
                 f'Falha ao configurar backend de inferência para {request.model_id}.') from exc
+
+
+class CockpitInferenceGateway(OpenAICompatibleInferenceGateway):
+    """Gateway que fixa toda inferência no endpoint OpenAI-compatible do Cockpit."""
+
+    def __init__(self, client: CockpitClient | None = None,
+                 model_factory: Callable[..., Any] = ChatOpenAI):
+        super().__init__(model_factory=model_factory)
+        self.client = client or CockpitClient()
+
+    def create_chat_model(self, request: InferenceRequest, *,
+                          callbacks: Sequence[Any] = ()) -> Any:
+        cockpit_base = self.client.base_url.rstrip('/') + '/v1'
+        if request.base_url.rstrip('/') != cockpit_base:
+            raise InferenceConfigurationError(
+                'Inferência deve usar exclusivamente a URL /v1 do Master Cockpit.')
+        try:
+            return self.model_factory(
+                base_url=cockpit_base,
+                api_key=self.client.token or 'cockpit',
+                model=request.model_id,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+                timeout=request.timeout_seconds,
+                max_retries=request.max_retries,
+                callbacks=list(callbacks),
+                stream_usage=True,
+            )
+        except Exception as exc:
+            raise InferenceConfigurationError(
+                f'Falha ao configurar Cockpit para {request.model_id}.') from exc

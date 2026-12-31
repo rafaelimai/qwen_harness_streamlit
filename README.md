@@ -271,9 +271,33 @@ Somente arquivos regulares dentro de `outputs/` são publicados. Links simbólic
 | `LLAMA_SERVER` | `~/llama.cpp/build/bin/llama-server` | Executável do servidor |
 | `MODEL_PATH` | `~/models/Qwen3-Coder-Next/Qwen3-Coder-Next-Q4_K_M.gguf` | Arquivo GGUF |
 | `THREADS` | `20` | Threads usadas pelo `llama-server` |
+| `GPU_LAYERS` | `auto` | Camadas enviadas à GPU (`0` força somente CPU) |
+| `GPU_DEVICE` | `auto` | Primeiro dispositivo CUDA disponível (ou nome como `CUDA0`) |
+| `GPU_FIT_TARGET` | `1024` | Margem de VRAM, em MiB, preservada pelo ajuste automático |
 | `CONTEXT` | `262144` | Tamanho do contexto |
 | `PORT` | `8501` | Porta da interface Streamlit |
 | `HARNESS_RUNNER_IMAGE` | `qwen-harness-runner:1` | Imagem Docker do executor |
+
+### GPU NVIDIA
+
+O inicializador usa a GPU automaticamente quando `GPU_LAYERS` não é `0`. Antes
+da primeira execução, confirme o driver e o backend CUDA do `llama.cpp`:
+
+```bash
+nvidia-smi
+~/llama.cpp/build/bin/llama-server --list-devices
+```
+
+O segundo comando deve listar ao menos `CUDA0`. Se não listar, recompile:
+
+```bash
+cd ~/llama.cpp
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
+```
+
+Para iniciar provisoriamente apenas com CPU, use
+`GPU_LAYERS=0 bash iniciar_tudo.sh`.
 
 Use o mesmo `HARNESS_DATA_DIR` e `HARNESS_RUNNER_IMAGE` na interface e no worker. O Docker e os dados precisam estar na mesma máquina porque os snapshots são montados no contêiner.
 
@@ -404,3 +428,7 @@ Esta harness foi desenvolvida com uso intensivo de IA para gerar código, testes
 O projeto também é um laboratório de aprendizado em AI Engineering. Meu trabalho envolve definir o escopo, discutir as decisões de arquitetura, integrar os componentes e investigar os problemas encontrados durante o uso. A compreensão e a validação do código avançam junto com o desenvolvimento.
 
 Os testes automatizados, as verificações realizadas com componentes simulados e as limitações conhecidas estão documentados para distinguir o que foi implementado do que já foi validado em condições reais.
+
+## Avaliações experimentais
+
+Resultados de benchmarks e avaliações do agente, incluindo execuções falhas e limitações de evidência, estão no catálogo de [experimentos](experiments/README.md). O primeiro registro analisa a geração e o teste de um comparador de métodos para calcular dígitos de π.
