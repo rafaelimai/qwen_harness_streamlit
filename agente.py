@@ -1,5 +1,6 @@
 """Harness: Qwen -> ferramentas -> Qwen; execuções delegadas ao worker SQLite/Docker."""
 import json
+import os
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -19,7 +20,7 @@ from security import (RISK_ORDER, SecurityStore, assess_content, assess_file, as
                       decision_for, format_alerts, merge_semantic_review, safe_to_display)
 from token_meter import TokenMeter, TokenMeterCallback
 from inference import (InferenceGatewayProtocol, InferenceRequest,
-                       OpenAICompatibleInferenceGateway)
+                       CockpitInferenceGateway, OpenAICompatibleInferenceGateway)
 
 SYSTEM = '''Você é um assistente de pesquisa e programação no homelab. Responda em português.
 Você converte documentos, consulta arquivos, grava texto/código e enfileira Python.
@@ -464,7 +465,14 @@ def build_agent(root: Path, base_url: str, model: str, temperature: float, max_t
                                         purpose=purpose)
     # Manter a factory injetável neste módulo preserva os testes e integrações que
     # substituem o cliente, enquanto toda construção fica delegada ao gateway.
-    gateway = inference_gateway or OpenAICompatibleInferenceGateway(model_factory=ChatOpenAI)
+    if inference_gateway is not None:
+        gateway = inference_gateway
+    elif base_url.rstrip('/') == os.environ.get('COCKPIT_BASE_URL',
+                                                  'http://127.0.0.1:8765').rstrip('/') + '/v1':
+        gateway = CockpitInferenceGateway(model_factory=ChatOpenAI)
+    else:
+        # Compatibilidade temporária para testes/doubles e modo local explícito.
+        gateway = OpenAICompatibleInferenceGateway(model_factory=ChatOpenAI)
     raw_llm = gateway.create_chat_model(
         InferenceRequest(base_url=base_url, model_id=model,
                          temperature=temperature, max_tokens=max_tokens),

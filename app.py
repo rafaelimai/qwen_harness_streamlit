@@ -29,6 +29,7 @@ from storage import (artifacts, create_session, safe_name,
                      save_session_settings, session_meta, session_settings,
                      rename_session)
 from token_meter import TokenMeter
+from harness_config import cockpit_enabled, inference_base_url, migrate_legacy_settings
 
 st.set_page_config(page_title='Qwen · Homelab', page_icon='🧪', layout='wide')
 BASE = data_dir()
@@ -126,12 +127,15 @@ meta = session_meta(root)
 default_profile = MODEL_PROFILES.get(MODEL_PROFILES.default_profile_id)
 llm_defaults = {
     'profile_id': MODEL_PROFILES.default_profile_id,
-    'base_url': os.environ.get('LLAMA_BASE_URL', default_profile['base_url']),
+    'base_url': inference_base_url(default_profile['base_url']),
     'model': os.environ.get('LLAMA_MODEL', default_profile['model_id']),
     'max_tokens': default_profile['generation']['max_tokens'],
     'temperature': default_profile['generation']['temperature'],
 }
 saved_llm = session_settings(root, llm_defaults)
+saved_llm = migrate_legacy_settings(saved_llm, default_model=default_profile['model_id'])
+if cockpit_enabled() and saved_llm != session_settings(root, llm_defaults):
+    save_session_settings(root, saved_llm)
 conversation_db = ensure_runtime_conversation(root, saved_llm['model'])
 st.session_state.messages = load_messages(conversation_db, root.name)
 store = JobStore(BASE)
@@ -236,8 +240,12 @@ with st.sidebar:
                               else saved_llm['max_tokens'])
         initial_temperature = (selected_profile['generation']['temperature'] if profile_changed
                                else saved_llm['temperature'])
-        base_url = st.text_input('API do llama.cpp', initial_base_url,
-                                 key=f'base_url_{root.name}_{profile_id}')
+        if cockpit_enabled():
+            base_url = inference_base_url()
+            st.caption(f'Inferência delegada ao Master Cockpit: `{base_url}`')
+        else:
+            base_url = st.text_input('API compatível (modo local)', initial_base_url,
+                                     key=f'base_url_{root.name}_{profile_id}')
         model = st.text_input('Modelo / alias', initial_model,
                               key=f'model_{root.name}_{profile_id}')
         max_tokens = st.number_input('Máximo de tokens por resposta', min_value=128,
@@ -468,7 +476,18 @@ def model_log_tail():
 
 
 def render_model_status(base_url: str, model: str, sampled_at: float):
-    """Mostra prontidão da API e consumo do processo durante o carregamento."""
+    """Mostra o estado do provider sem inspecionar processos no modo Cockpit."""
+    if cockpit_enabled():
+        try:
+            response = requests.get(base_url.rstrip('/')[:-3] + '/health', timeout=1)
+            response.raise_for_status()
+            payload = response.json()
+            st.success(f'Master Cockpit disponível · modelo lógico **{model}**.')
+            if isinstance(payload, dict) and payload.get('status'):
+                st.caption(f"Health: {payload['status']}")
+        except (requests.RequestException, ValueError, TypeError):
+            st.error(f'Master Cockpit indisponível em `{base_url.rstrip("/")[:-3]}`.')
+        return
     ready = False
     available = []
     try:

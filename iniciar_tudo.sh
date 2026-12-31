@@ -11,21 +11,21 @@ APP_DIR="$(cd -- "$APP_DIR" && pwd)"
 SESSION="${HARNESS_TMUX_SESSION:-qwen-harness}"
 PY="$APP_DIR/.venv/bin/python"
 export HARNESS_DATA_DIR="${HARNESS_DATA_DIR:-$APP_DIR/data}"
-export LLAMA_BASE_URL="${LLAMA_BASE_URL:-http://127.0.0.1:8080/v1}"
-export LLAMA_MODEL="${LLAMA_MODEL:-qwen}"
+export HARNESS_INFERENCE_MODE="${HARNESS_INFERENCE_MODE:-cockpit}"
+export COCKPIT_BASE_URL="${COCKPIT_BASE_URL:-http://127.0.0.1:8765}"
 export HARNESS_RUNNER_IMAGE="${HARNESS_RUNNER_IMAGE:-qwen-harness-runner:1}"
 export PORT="${PORT:-8501}"
 
 fail() { echo "Erro: $*" >&2; exit 1; }
 
-api_ready() {
+cockpit_ready() {
     "$PY" -c 'import json,sys,urllib.request
 try:
-    with urllib.request.urlopen(sys.argv[1].rstrip("/")+"/models", timeout=3) as r:
-        models=json.load(r).get("data",[])
-    sys.exit(0 if any(m.get("id")==sys.argv[2] for m in models) else 1)
+    with urllib.request.urlopen(sys.argv[1].rstrip("/")+"/health", timeout=3) as r:
+        payload=json.load(r)
+    sys.exit(0 if isinstance(payload,dict) else 1)
 except Exception:
-    sys.exit(1)' "$LLAMA_BASE_URL" "$LLAMA_MODEL"
+    sys.exit(1)' "$COCKPIT_BASE_URL"
 }
 
 port_busy() {
@@ -40,7 +40,7 @@ except OSError:
 if [[ "${1:-}" == '--service' ]]; then
     cd -- "$APP_DIR"
     case "${2:-}" in
-        modelo) exec bash iniciar_modelo.sh ;;
+        modelo) exec bash iniciar_modelo.sh "${3:-${CONTEXT:-262144}}" ;;
         worker) exec bash iniciar_worker.sh ;;
         coordenador) exec bash iniciar_coordenador.sh ;;
         interface) exec bash iniciar_interface.sh ;;
@@ -48,7 +48,31 @@ if [[ "${1:-}" == '--service' ]]; then
     esac
 fi
 
-case "${1:-start}" in start|status|attach) ;; *) fail 'Uso: bash iniciar_tudo.sh [start|status|attach]' ;; esac
+case "${1:-start}" in
+    start)
+        ACTION=start
+        CONTEXT_SIZE="${2:-${CONTEXT:-262144}}"
+        (( $# <= 2 )) || fail 'Uso: bash iniciar_tudo.sh [start] [tokens]'
+        ;;
+    status|attach)
+        ACTION="$1"
+        (( $# == 1 )) || fail "Uso: bash iniciar_tudo.sh $1"
+        ;;
+    '' )
+        ACTION=start
+        CONTEXT_SIZE="${CONTEXT:-262144}"
+        ;;
+    [1-9]|[1-9][0-9]*)
+        ACTION=start
+        CONTEXT_SIZE="$1"
+        (( $# == 1 )) || fail 'Uso: bash iniciar_tudo.sh [start] [tokens]'
+        ;;
+    *) fail 'Uso: bash iniciar_tudo.sh [start] [tokens] | status | attach' ;;
+esac
+if [[ "$ACTION" == start ]]; then
+    [[ "$CONTEXT_SIZE" =~ ^[1-9][0-9]*$ ]] \
+        || fail "Tamanho de contexto inválido: $CONTEXT_SIZE"
+fi
 [[ "$SESSION" =~ ^[a-zA-Z0-9_-]+$ ]] || fail 'Nome de sessão inválido.'
 command -v tmux >/dev/null || fail 'Instale tmux: sudo apt install tmux'
 
@@ -60,9 +84,9 @@ show_status() {
     echo 'Para reiniciar uma janela encerrada: tmux respawn-window -t SESSAO:NOME'
 }
 
-if [[ "${1:-}" == status || "${1:-}" == attach ]]; then
+if [[ "$ACTION" == status || "$ACTION" == attach ]]; then
     tmux has-session -t "$SESSION" 2>/dev/null || fail "Sessão $SESSION ainda não existe. Execute sem argumentos."
-    if [[ "$1" == status ]]; then show_status; exit 0; fi
+    if [[ "$ACTION" == status ]]; then show_status; exit 0; fi
     if [[ -n "${TMUX:-}" ]]; then exec tmux switch-client -t "$SESSION"; fi
     exec tmux attach-session -t "$SESSION"
 fi
@@ -88,17 +112,30 @@ for script in iniciar_modelo.sh iniciar_worker.sh iniciar_coordenador.sh iniciar
     [[ -f "$APP_DIR/$script" ]] || fail "Arquivo ausente: $script. É necessário o pacote v2 completo."
 done
 
-reuse_model=0
-if api_ready; then
-    reuse_model=1
-    echo 'Reutilizando a API do modelo que já está rodando.'
+reuse_model=1
+if [[ "$HARNESS_INFERENCE_MODE" == cockpit ]]; then
+    if cockpit_ready; then
+        echo "Master Cockpit disponível em $COCKPIT_BASE_URL."
+    else
+        echo "Aviso: Master Cockpit indisponível em $COCKPIT_BASE_URL; a interface ficará em modo degradado." >&2
+    fi
 else
+    export LLAMA_BASE_URL="${LLAMA_BASE_URL:-http://127.0.0.1:8080/v1}"
+    export LLAMA_MODEL="${LLAMA_MODEL:-qwen}"
+    reuse_model=0
+    if "$PY" -c 'import sys,urllib.request
+try: urllib.request.urlopen(sys.argv[1].rstrip("/")+"/models", timeout=3); sys.exit(0)
+except Exception: sys.exit(1)' "$LLAMA_BASE_URL"; then
+        reuse_model=1
+        echo 'Reutilizando a API local do modelo que já está rodando.'
+    else
     [[ "$LLAMA_BASE_URL" == 'http://127.0.0.1:8080/v1' ]] \
         || fail 'A API personalizada não respondeu. Inicie-a antes ou use o endereço padrão.'
     port_busy 8080 && fail 'Porta 8080 ocupada, mas a API/alias não está pronto. Aguarde ou confira o serviço antes de tentar novamente.'
     [[ "$LLAMA_MODEL" == qwen ]] || fail 'iniciar_modelo.sh cria o alias qwen; use LLAMA_MODEL=qwen.'
     [[ -x "${LLAMA_SERVER:-$HOME/llama.cpp/build/bin/llama-server}" ]] || fail 'llama-server não encontrado. Configure LLAMA_SERVER.'
-    [[ -f "${MODEL_PATH:-$HOME/models/Qwen3-Coder-Next/Qwen3-Coder-Next-Q4_K_M.gguf}" ]] || fail 'Modelo GGUF não encontrado. Configure MODEL_PATH.'
+        [[ -f "${MODEL_PATH:-$HOME/models/Qwen3-Coder-Next/Qwen3-Coder-Next-Q4_K_M.gguf}" ]] || fail 'Modelo GGUF não encontrado. Configure MODEL_PATH.'
+    fi
 fi
 [[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]] || fail 'PORT inválida.'
 port_busy "$PORT" && fail "Porta $PORT ocupada. Encerre a interface antiga ou escolha PORT=8502."
@@ -113,11 +150,11 @@ fi
 # que todas as janelas compartilhem os mesmos dados e configuração.
 SERVICE_ENV=(env "HARNESS_DIR=$APP_DIR" "HARNESS_DATA_DIR=$HARNESS_DATA_DIR"
     "HARNESS_TMUX_SESSION=$SESSION"
-    "LLAMA_BASE_URL=$LLAMA_BASE_URL" "LLAMA_MODEL=$LLAMA_MODEL"
+    "HARNESS_INFERENCE_MODE=$HARNESS_INFERENCE_MODE" "COCKPIT_BASE_URL=$COCKPIT_BASE_URL"
     "HARNESS_RUNNER_IMAGE=$HARNESS_RUNNER_IMAGE" "PORT=$PORT"
-    "THREADS=${THREADS:-20}" "CONTEXT=${CONTEXT:-262144}"
-    "MODEL_PATH=${MODEL_PATH:-$HOME/models/Qwen3-Coder-Next/Qwen3-Coder-Next-Q4_K_M.gguf}"
-    "LLAMA_SERVER=${LLAMA_SERVER:-$HOME/llama.cpp/build/bin/llama-server}"
+    "THREADS=${THREADS:-20}" "CONTEXT=$CONTEXT_SIZE"
+    "GPU_LAYERS=${GPU_LAYERS:-auto}" "GPU_DEVICE=${GPU_DEVICE:-auto}"
+    "GPU_FIT_TARGET=${GPU_FIT_TARGET:-1024}"
     "PATH=$PATH")
 
 reuse_worker=0
@@ -127,7 +164,6 @@ if [[ -f "$HARNESS_DATA_DIR/worker.lock" ]] && ! flock -n "$HARNESS_DATA_DIR/wor
 fi
 first=interface
 [[ "$reuse_worker" == 1 ]] || first=worker
-[[ "$reuse_model" == 1 ]] || first=modelo
 tmux_call new-session -d -s "$SESSION" -n "$first" -c "$APP_DIR"
 tmux_call set-option -t "$SESSION" @harness_dir "$APP_DIR"
 
@@ -137,10 +173,14 @@ start_window() {
         tmux_call new-window -d -t "$SESSION:" -n "$name" -c "$APP_DIR"
     fi
     tmux_call set-window-option -t "$SESSION:$name" remain-on-exit on
-    tmux_call respawn-window -k -t "$SESSION:$name" -c "$APP_DIR" \
-        "${SERVICE_ENV[@]}" bash "$SELF" --service "$name"
+    if [[ "$name" == modelo ]]; then
+        tmux_call respawn-window -k -t "$SESSION:$name" -c "$APP_DIR" \
+            "${SERVICE_ENV[@]}" bash "$SELF" --service "$name" "$CONTEXT_SIZE"
+    else
+        tmux_call respawn-window -k -t "$SESSION:$name" -c "$APP_DIR" \
+            "${SERVICE_ENV[@]}" bash "$SELF" --service "$name"
+    fi
 }
-[[ "$reuse_model" == 1 ]] || start_window modelo
 [[ "$reuse_worker" == 1 ]] || start_window worker
 start_window coordenador
 start_window interface
